@@ -1,0 +1,219 @@
+import 'dotenv/config';
+import express from 'express';
+import cors from 'cors';
+import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
+import { isIP, connect as connectSocket } from 'node:net';
+import { mkdirSync } from 'node:fs';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { Server } from 'socket.io';
+import { installGroups } from './groups.js';
+import { installMedia } from './media.js';
+import { installCalls } from './calls.js';
+
+const port = Number(process.env.NODE_PORT || 3000);
+const host = process.env.NODE_HOST || '0.0.0.0';
+const advertised = process.env.NODE_ADDRESS || '';
+const validPort = p => Number.isInteger(p) && p > 0 && p <= 65535;
+if (!validPort(port) || (advertised && isIP(advertised) !== 4)) throw Error('NODE_PORT / NODE_ADDRESS tidak valid (gunakan IPv4).');
+const dataDir = resolve(process.env.NODE_DATA_DIR || fileURLToPath(new URL('../data', import.meta.url)));
+mkdirSync(dataDir, { recursive: true });
+const db = new DatabaseSync(resolve(dataDir, 'node.sqlite'));
+db.exec(`PRAGMA journal_mode=WAL;
+ CREATE TABLE IF NOT EXISTS identity (id TEXT PRIMARY KEY);
+ CREATE TABLE IF NOT EXISTS peers (id TEXT PRIMARY KEY, name TEXT, host TEXT, port INTEGER);
+ CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, "from" TEXT, "to" TEXT, content TEXT, timestamp TEXT, status TEXT);`);
+if (!db.prepare('SELECT id FROM identity').get()) db.prepare('INSERT INTO identity VALUES (?)').run(randomUUID());
+if (!db.prepare('PRAGMA table_info(identity)').all().some(c => c.name === 'name')) {
+  db.exec('ALTER TABLE identity ADD COLUMN name TEXT');
+}
+if (!db.prepare('PRAGMA table_info(messages)').all().some(c => c.name === 'replyTo')) {
+  db.exec('ALTER TABLE messages ADD COLUMN replyTo TEXT');
+}
+const identityRow = db.prepare('SELECT id, name FROM identity').get();
+const nodeId = identityRow.id;
+let name = (identityRow.name || process.env.NODE_NAME || `NEXA-${nodeId.slice(0, 8)}`).slice(0, 80);
+const identity = address => ({ id: nodeId, name, host: advertised || address, port });
+const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+const validPeer = p => p && uuid(p.id) && p.id !== nodeId && typeof p.name === 'string' && p.name.length <= 80 && isIP(p.host) === 4 && validPort(p.port);
+const parseReply = raw => {
+  if (!raw) return null;
+  if (typeof raw === 'string') { try { return JSON.parse(raw); } catch { return null; } }
+  return raw;
+};
+const validReply = r => {
+  if (r == null) return null;
+  if (typeof r !== 'object' || !uuid(r.id) || typeof r.senderName !== 'string' || typeof r.preview !== 'string') return false;
+  return { id: r.id, senderName: r.senderName.slice(0, 80), preview: r.preview.slice(0, 140) };
+};
+const statuses = new Map(); // Status selalu berdasarkan request aktual, tidak dipersist.
+const app = express();
+const http = createServer(app);
+const origin = process.env.MANUAL_CLIENT_ORIGIN || 'http://localhost:5173';
+app.use(cors({ origin }));
+app.use(['/api/calls/signal', '/call/signal'], express.json({ limit: '64kb' }));
+app.use(express.json({ limit: '16kb' }));
+const io = new Server(http, { cors: { origin } });
+const media = installMedia({ app, db, dataDir, uuid });
+const peers = () => db.prepare('SELECT * FROM peers').all().map(p => ({ ...p, ...(statuses.get(p.id) || { status: 'Offline', checkedAt: null }) }));
+function mark(id, connected) {
+  statuses.set(id, { status: connected ? 'Connected' : 'Offline', checkedAt: new Date().toISOString() });
+  io.emit('peers', peers());
+}
+function savePeer(p) {
+  db.prepare('INSERT INTO peers VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, host=excluded.host, port=excluded.port').run(p.id, p.name, p.host, p.port);
+  mark(p.id, true);
+}
+const wrap = fn => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
+async function request(peer, path, body) {
+  const response = await fetch(`http://${peer.host}:${peer.port}${path}`, {
+    method: body ? 'POST' : 'GET',
+    ...(body?.attachment ? media.outgoing(body) : { headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined }),
+    signal: AbortSignal.timeout(body?.attachment ? 30000 : 4000), redirect: 'error'
+  });
+  const result = await response.json();
+  if (!response.ok) throw Error(result.error || `HTTP ${response.status}`);
+  return result;
+}
+// OS memilih interface yang benar untuk tujuan LAN/Hamachi; NODE_ADDRESS bisa mengoverride.
+function sourceAddress(peer) {
+  if (advertised) return Promise.resolve(advertised);
+  return new Promise((resolveAddress, reject) => {
+    const socket = connectSocket({ host: peer.host, port: peer.port });
+    socket.setTimeout(4000);
+    socket.once('connect', () => { const address = socket.localAddress.replace(/^::ffff:/, ''); socket.destroy(); resolveAddress(address); });
+    socket.once('timeout', () => socket.destroy(Error('Peer tidak merespons.')));
+    socket.once('error', reject);
+  });
+}
+app.get('/api/node/info', (req, res) => res.json(identity(req.socket.localAddress.replace(/^::ffff:/, ''))));
+app.post('/api/node/profile', wrap(async (req, res) => {
+  const nextName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  if (!nextName || nextName.length > 80) return res.status(400).json({ error: 'Nama node harus 1–80 karakter.' });
+  name = nextName;
+  db.prepare('UPDATE identity SET name=? WHERE id=?').run(name, nodeId);
+  const info = identity(req.socket.localAddress.replace(/^::ffff:/, ''));
+  io.emit('node', info);
+  void Promise.allSettled(peers().map(async p => {
+    const addr = await sourceAddress(p);
+    await request(p, '/hello', identity(addr));
+  }));
+  res.json(info);
+}));
+app.get('/api/peers', (_req, res) => res.json(peers()));
+app.post('/api/peers/connect', wrap(async (req, res) => {
+  const target = { host: req.body?.host, port: Number(req.body?.port) };
+  if (isIP(target.host) !== 4 || !validPort(target.port)) return res.status(400).json({ error: 'Masukkan IPv4 dan port 1–65535.' });
+  try {
+    const remote = await request(target, '/hello', identity(await sourceAddress(target)));
+    if (!validPeer(remote)) throw Error('Identitas peer tidak valid atau terhubung ke node sendiri.');
+    savePeer({ ...remote, ...target });
+    res.json(peers().find(p => p.id === remote.id));
+  } catch (error) {
+    for (const p of peers().filter(p => p.host === target.host && p.port === target.port)) mark(p.id, false);
+    res.status(502).json({ error: `Connect gagal: ${error.message}` });
+  }
+}));
+app.post('/hello', (req, res) => {
+  if (!validPeer(req.body)) return res.status(400).json({ error: 'Identitas peer tidak valid atau node sendiri.' });
+  savePeer(req.body);
+  res.json(identity(req.socket.localAddress.replace(/^::ffff:/, '')));
+});
+const decorateMessage = row => row ? media.decorate({ ...row, replyTo: parseReply(row.replyTo) }) : null;
+const getMessage = id => decorateMessage(db.prepare('SELECT * FROM messages WHERE id=?').get(id));
+const sameMessage = (a, b) => ['id', 'from', 'to', 'content', 'timestamp'].every(k => a[k] === b[k]) && media.same(a, b);
+function insertMessage(m, status, bytes) {
+  const replyJson = m.replyTo ? JSON.stringify(m.replyTo) : null;
+  media.persist(m, bytes, () => db.prepare('INSERT INTO messages (id, "from", "to", content, timestamp, status, replyTo) VALUES (?, ?, ?, ?, ?, ?, ?)').run(m.id, m.from, m.to, m.content, m.timestamp, status, replyJson));
+  io.emit('message', getMessage(m.id));
+}
+app.post('/message', (req, res) => {
+  media.prepare(req, true);
+  const m = req.body;
+  const replyTo = validReply(m?.replyTo);
+  if (!m || !uuid(m.id) || m.to !== nodeId || !db.prepare('SELECT id FROM peers WHERE id=?').get(String(m.from)) || replyTo === false || typeof m.content !== 'string' || !m.content.trim() || m.content.length > 4000 || typeof m.timestamp !== 'string' || !Number.isFinite(Date.parse(m.timestamp))) return res.status(400).json({ error: 'Pesan tidak valid; lakukan /hello terlebih dahulu.' });
+  const old = getMessage(m.id);
+  if (old && !sameMessage(old, m)) return res.status(409).json({ error: 'ID sudah digunakan untuk pesan berbeda.' });
+  if (!old) insertMessage({ ...m, ...(replyTo ? { replyTo } : {}) }, 'received', req.mediaBytes);
+  mark(m.from, true);
+  res.json({ ok: true, id: m.id, duplicate: Boolean(old) });
+});
+app.get('/api/messages', (req, res) => res.json(db.prepare('SELECT * FROM messages WHERE "from"=? OR "to"=? ORDER BY timestamp, rowid').all(String(req.query.peer || ''), String(req.query.peer || '')).map(decorateMessage)));
+const sending = new Set();
+app.post('/api/messages', wrap(async (req, res) => {
+  media.prepare(req);
+  const { id = randomUUID(), to, content } = req.body || {};
+  const replyTo = validReply(req.body?.replyTo);
+  if (!uuid(id) || replyTo === false || typeof content !== 'string' || !content.trim() || content.length > 4000 || !uuid(to)) return res.status(400).json({ error: 'Pesan harus berisi 1–4000 karakter dan ID valid.' });
+  const peer = db.prepare('SELECT * FROM peers WHERE id=?').get(to);
+  if (!peer) return res.status(404).json({ error: 'Peer belum ditambahkan.' });
+  let m = getMessage(id);
+  if (m && req.body.attachment && !media.same(m, req.body)) return res.status(409).json({ error: 'UUID attachment berbeda.' });
+  if (m && (m.from !== nodeId || m.to !== to || m.content !== content)) return res.status(409).json({ error: 'ID sudah digunakan.' });
+  if (m?.status === 'delivered') return res.json(m);
+  if (sending.has(id)) return res.status(409).json({ error: 'Pesan sedang dikirim.' });
+  if (!m) { insertMessage({ id, from: nodeId, to, content, timestamp: new Date().toISOString(), attachment: req.body.attachment, ...(replyTo ? { replyTo } : {}) }, 'pending', req.mediaBytes); m = getMessage(id); }
+  sending.add(id);
+  try {
+    const ack = await request(peer, '/message', m);
+    if (ack.ok !== true || ack.id !== id) throw Error('ACK peer tidak valid.');
+    db.prepare('UPDATE messages SET status=? WHERE id=?').run('delivered', id);
+    mark(to, true);
+    res.json(getMessage(id));
+  } catch (error) {
+    db.prepare('UPDATE messages SET status=? WHERE id=?').run('failed', id);
+    mark(to, false);
+    res.status(502).json({ error: `Pengiriman belum terkonfirmasi: ${error.message}`, message: getMessage(id) });
+  } finally { sending.delete(id); io.emit('message', getMessage(id)); }
+}));
+installGroups({ app, db, io, nodeId, name, getName: () => name, peers, request, uuid, wrap, media });
+const calls = installCalls({ app, io, db, nodeId, peers, request, uuid, wrap });
+function removePeerById(req, res) {
+  const id = String(req.params.id || '');
+  if (!uuid(id)) return res.status(400).json({ error: 'ID peer tidak valid.' });
+  const existing = db.prepare('SELECT * FROM peers WHERE id=?').get(id);
+  if (!existing) return res.status(404).json({ error: 'Peer tidak ditemukan.' });
+  calls.removePeer(id); // Kirim hangup sebelum alamat peer dihapus.
+  db.prepare('DELETE FROM peers WHERE id=?').run(id);
+  statuses.delete(id);
+  io.emit('peers', peers());
+  res.json({ ok: true, id });
+}
+app.delete('/api/peers/:id', removePeerById);
+app.post('/api/peers/:id/remove', removePeerById);
+app.post('/api/typing', (req, res) => {
+  const to = String(req.body?.to || '');
+  const typing = Boolean(req.body?.typing);
+  if (!uuid(to)) return res.status(400).json({ error: 'Peer tidak valid.' });
+  const peer = db.prepare('SELECT * FROM peers WHERE id=?').get(to);
+  if (peer) void request(peer, '/typing', { from: nodeId, typing }).catch(() => {});
+  res.json({ ok: true });
+});
+app.post('/typing', (req, res) => {
+  const from = String(req.body?.from || '');
+  if (!uuid(from) || !db.prepare('SELECT id FROM peers WHERE id=?').get(from)) return res.status(400).json({ error: 'Peer tidak dikenal.' });
+  io.emit('typing', { peerId: from, typing: Boolean(req.body?.typing) });
+  res.json({ ok: true });
+});
+// Hanya memeriksa peer yang sudah ditambahkan; tidak melakukan discovery.
+let checking = false;
+const heartbeat = setInterval(async () => {
+  if (checking) return;
+  checking = true;
+  try { await Promise.all(peers().map(async p => {
+    try { const remote = await request(p, '/api/node/info'); mark(p.id, remote.id === p.id); }
+    catch { mark(p.id, false); }
+  })); } finally { checking = false; }
+}, 5000);
+const clientDist = resolve(dirname(fileURLToPath(import.meta.url)), '../../client/dist');
+app.use(express.static(clientDist));
+app.use((error, _req, res, _next) => {
+  if (res.headersSent) return _next(error);
+  console.error(error.message);
+  res.status(error.status || 500).json({ error: error.status === 413 ? 'File terlalu besar atau kosong (maksimum 10 MiB).' : error.status ? error.message : 'Kesalahan penyimpanan/server.' });
+});
+http.listen(port, host, () => console.log(`NEXA ${nodeId} listening http://${host}:${port}`));
+http.on('error', error => { console.error(error.message); process.exit(1); });
+for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { clearInterval(heartbeat); io.close(); http.close(() => { db.close(); process.exit(0); }); });

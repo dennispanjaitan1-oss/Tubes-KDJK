@@ -1,3 +1,5 @@
+> **NEXA v2 Tahap 1:** mode default sekarang Manual LAN P2P via HTTP dengan SQLite lokal (Node.js >=24.13.0). Lihat [cara menjalankan, hasil tes, dan handoff](docs/HANDOFF_CODEX_P2P_STAGE1.md). Bagian di bawah mendokumentasikan arsitektur lama; tes E2E/MySQL lama memerlukan frontend dan backend legacy.
+
 # NEXA — Peer-to-Peer Messenger (Tubes)
 
 Hasil pemeriksaan, perubahan, bukti tes, dan batasan runtime tersedia di [laporan audit lengkap](docs/FULL_AUDIT_REPORT.md).
