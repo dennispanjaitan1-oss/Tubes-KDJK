@@ -31,6 +31,8 @@ import CreateGroupModal from './components/CreateGroupModal.jsx';
 import MediaComposer, { MediaBubble } from './components/MediaComposer.jsx';
 import useCall from './useCall.js';
 import CallPanel from './components/CallPanel.jsx';
+import useGroupCall from './useGroupCall.js';
+import GroupCallPanel from './components/GroupCallPanel.jsx';
 
 async function api(path, body, binary) {
   const response = await fetch(path, {
@@ -64,6 +66,8 @@ export default function ManualApp() {
   const [node, setNode] = useState(null);
   const [peers, setPeers] = useState([]);
   const [groups, setGroups] = useState([]);
+  const groupCalls = useGroupCall(groups);
+  const callBusy = calls.active || calls.otherTabBusy || groupCalls.active || groupCalls.otherTabBusy;
   const [groupStats, setGroupStats] = useState(null);
   const [callHistory, setCallHistory] = useState([]);
   const [groupOpen, setGroupOpen] = useState(false);
@@ -655,9 +659,10 @@ export default function ManualApp() {
                           Kirim Ulang Metadata
                         </button>
                       )}
+                      {activeGroup && !activeGroup.left && <button type="button" className="icon-btn" aria-label="Start group video call" title="Mulai / gabung video call grup" disabled={!groupCalls.ready || callBusy} onClick={() => groupCalls.start(activeGroup.id)}><Video size={18} /></button>}
                       {activeGroup && !activeGroup.left && <button className="glass-btn sm" disabled={busy || !localOnline} onClick={handleLeaveGroup}>Leave Group</button>}
-                      {activePeer && <button className="icon-btn" aria-label="Start voice call" title={calls.otherTabBusy ? 'Panggilan sedang aktif di tab lain' : 'Voice call'} disabled={!calls.ready || calls.active || calls.otherTabBusy} onClick={() => calls.start(activePeer)}><Phone size={18} /></button>}
-                      {activePeer && <button className="icon-btn" aria-label="Start video call" title={calls.otherTabBusy ? 'Panggilan sedang aktif di tab lain' : 'Video call'} disabled={!calls.ready || calls.active || calls.otherTabBusy} onClick={() => calls.start(activePeer, 'video')}><Video size={18} /></button>}
+                      {activePeer && <button className="icon-btn" aria-label="Start voice call" title={calls.otherTabBusy ? 'Panggilan sedang aktif di tab lain' : 'Voice call'} disabled={!calls.ready || callBusy} onClick={() => calls.start(activePeer)}><Phone size={18} /></button>}
+                      {activePeer && <button className="icon-btn" aria-label="Start video call" title={calls.otherTabBusy ? 'Panggilan sedang aktif di tab lain' : 'Video call'} disabled={!calls.ready || callBusy} onClick={() => calls.start(activePeer, 'video')}><Video size={18} /></button>}
                     </header>
 
                     {chatSearchOpen && (
@@ -776,7 +781,7 @@ export default function ManualApp() {
                           </button>
                         </div>
                       )}
-                      <MediaComposer key={selected} draft={draft} onDraft={handleDraftChange} onText={() => handleSend()} onMedia={handleMedia} busy={busy} disabled={!localOnline || Boolean(activeGroup?.left)} recordingBlocked={calls.active || calls.otherTabBusy} />
+                      <MediaComposer key={selected} draft={draft} onDraft={handleDraftChange} onText={() => handleSend()} onMedia={handleMedia} busy={busy} disabled={!localOnline || Boolean(activeGroup?.left)} recordingBlocked={callBusy} />
                       <div className="composer-note">
                         {activeGroup ? (activeGroup.left ? 'Anda sudah keluar. Riwayat lokal tetap tersedia.' : 'ACK hanya dari peer langsung, bukan seluruh anggota. Forwarding memakai UUID sama dan TTL.') : 'Delivered berarti ACK diterima dari node tujuan; bukan tanda pesan dibaca.'}
                       </div>
@@ -996,7 +1001,7 @@ export default function ManualApp() {
               <div className="glass-card">
                 <strong style={{ display: 'block', marginBottom: 6 }}>Cakupan Mode Manual P2P</strong>
                 <p className="muted" style={{ margin: 0, fontSize: 13, lineHeight: 1.6 }}>
-                  Teks, file/gambar (maksimum 10 MiB), dan voice note (maksimum 2 menit) tersedia untuk private chat dan grup. Voice/video call pribadi memakai WebRTC dengan signaling HTTP antarnode, tanpa TURN default. Mikrofon/kamera memerlukan localhost atau HTTPS. Group call dan rekaman panggilan tidak tersedia.
+                  Teks, file/gambar (maksimum 10 MiB), dan voice note (maksimum 2 menit) tersedia untuk private chat dan grup. Voice/video call pribadi memakai WebRTC dengan signaling HTTP antarnode, tanpa TURN default. Mikrofon/kamera memerlukan localhost atau HTTPS. Video call grup memakai koneksi mesh (setiap peserta harus saling Connect Peer); kualitas turun otomatis saat peserta bertambah. Rekaman panggilan dan riwayat panggilan grup tidak tersedia.
                 </p>
               </div>
               <div className="glass-card call-history">
@@ -1015,6 +1020,7 @@ export default function ManualApp() {
 
         <AnimatePresence>
           {calls.call && <CallPanel controller={calls} />}
+          {groupCalls.call && <GroupCallPanel controller={groupCalls} groupName={groups.find(g => g.id === groupCalls.call.groupId)?.name || 'Grup'} />}
           {groupOpen && <CreateGroupModal peers={peers} localOnline={localOnline} onClose={() => setGroupOpen(false)} onCreate={handleCreateGroup} />}
           {connectOpen && (
             <ConnectPeerModal

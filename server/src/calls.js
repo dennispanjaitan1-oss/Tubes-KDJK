@@ -1,5 +1,5 @@
 // Signaling saja. Media audio/video tidak pernah melewati backend ini.
-export function installCalls({ app, io, db, nodeId, peers, request, uuid, wrap }) {
+export function installCalls({ app, io, db, nodeId, peers, request, uuid, wrap, otherBusy }) {
   db.exec(`CREATE TABLE IF NOT EXISTS call_history (callId TEXT PRIMARY KEY, peerId TEXT, peerName TEXT, direction TEXT, mediaType TEXT, startedAt TEXT, connectedAt TEXT, endedAt TEXT, durationSeconds REAL, status TEXT, reason TEXT);`);
   // Jangan menghitung waktu node mati sebagai durasi panggilan.
   db.prepare("UPDATE call_history SET endedAt=?, durationSeconds=NULL, status='failed', reason='node-restarted' WHERE endedAt IS NULL").run(new Date().toISOString());
@@ -88,7 +88,7 @@ export function installCalls({ app, io, db, nodeId, peers, request, uuid, wrap }
     if (!peer) return res.status(404).json({ error: 'Peer belum dikenal.' });
     let s = active;
     if (m.type === 'invite') {
-      if (s) return res.status(409).json({ error: 'Node sedang menerima/menjalankan panggilan lain.' });
+      if (s || otherBusy()) return res.status(409).json({ error: 'Node sedang menerima/menjalankan panggilan lain.' });
       if (ended.has(m.callId) || db.prepare('SELECT 1 FROM call_history WHERE callId=?').get(m.callId)) return res.status(409).json({ error: 'Sesi panggilan sudah selesai.' });
       s = reserve(m, b.socketId, 'outgoing');
     } else {
@@ -118,6 +118,7 @@ export function installCalls({ app, io, db, nodeId, peers, request, uuid, wrap }
     if (m.type === 'invite') {
       if (ended.has(m.callId) || !s && db.prepare('SELECT 1 FROM call_history WHERE callId=?').get(m.callId)) return ack('expired');
       if (s) return ack(s.callId === m.callId && s.peerId === m.from && s.direction === 'incoming' ? 'delivered' : 'busy');
+      if (otherBusy()) return ack('busy');
       const owner = [...io.sockets.sockets.values()].find(socket => socket.handshake.auth?.calls === true);
       if (!owner) return ack('unavailable');
       s = reserve(m, owner.id, 'incoming');
@@ -133,6 +134,7 @@ export function installCalls({ app, io, db, nodeId, peers, request, uuid, wrap }
     ack('delivered');
   });
   return {
+    busy: () => Boolean(active),
     removePeer(id) {
       if (active?.peerId === id) end(active, 'peer-removed', true);
     }

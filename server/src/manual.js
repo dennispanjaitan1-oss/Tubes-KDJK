@@ -13,6 +13,7 @@ import { Server } from 'socket.io';
 import { installGroups } from './groups.js';
 import { installMedia } from './media.js';
 import { installCalls } from './calls.js';
+import { installGroupCalls } from './groupCalls.js';
 
 const port = Number(process.env.NODE_PORT || 3000);
 const host = process.env.NODE_HOST || '0.0.0.0';
@@ -69,7 +70,7 @@ if (httpsEnabled) {
 }
 const origin = process.env.MANUAL_CLIENT_ORIGIN || 'http://localhost:5173';
 app.use(cors({ origin }));
-app.use(['/api/calls/signal', '/call/signal'], express.json({ limit: '64kb' }));
+app.use(['/api/calls/signal', '/call/signal', '/api/group-calls/signal', '/group-call/signal'], express.json({ limit: '64kb' }));
 app.use(express.json({ limit: '16kb' }));
 const io = new Server(http, { cors: { origin } });
 // Satu Engine.IO/Socket.IO: socket HTTP dan HTTPS berbagi room, owner dan call state.
@@ -187,13 +188,17 @@ app.post('/api/messages', wrap(async (req, res) => {
   } finally { sending.delete(id); io.emit('message', getMessage(id)); }
 }));
 installGroups({ app, db, io, nodeId, name, getName: () => name, peers, request, uuid, wrap, media });
-const calls = installCalls({ app, io, db, nodeId, peers, request, uuid, wrap });
+// Panggilan pribadi dan grup saling mengunci: satu node hanya satu panggilan.
+let groupCalls;
+const calls = installCalls({ app, io, db, nodeId, peers, request, uuid, wrap, otherBusy: () => groupCalls.busy() });
+groupCalls = installGroupCalls({ app, io, db, nodeId, peers, request, uuid, wrap, otherBusy: () => calls.busy() });
 function removePeerById(req, res) {
   const id = String(req.params.id || '');
   if (!uuid(id)) return res.status(400).json({ error: 'ID peer tidak valid.' });
   const existing = db.prepare('SELECT * FROM peers WHERE id=?').get(id);
   if (!existing) return res.status(404).json({ error: 'Peer tidak ditemukan.' });
   calls.removePeer(id); // Kirim hangup sebelum alamat peer dihapus.
+  groupCalls.removePeer(id);
   db.prepare('DELETE FROM peers WHERE id=?').run(id);
   statuses.delete(id);
   io.emit('peers', peers());
