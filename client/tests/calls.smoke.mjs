@@ -1,3 +1,4 @@
+import { tlsEnv, browserUrl, verifyHttps, watchHttps } from './https-support.mjs';
 // Media sintetis Chrome, dua node lokal. Bukan uji perangkat/Hamachi fisik.
 import { chromium } from '@playwright/test';
 import { spawn } from 'node:child_process';
@@ -18,7 +19,8 @@ async function api(port, path, body) {
 async function start(name) {
   const socket = createServer(); socket.listen(0, '127.0.0.1'); await once(socket, 'listening');
   const port = socket.address().port; await new Promise(r => socket.close(r));
-  const child = spawn(process.execPath, ['src/manual.js'], { cwd: new URL('../../server/', import.meta.url), env: { ...process.env, NODE_PORT: String(port), NODE_HOST: '127.0.0.1', NODE_ADDRESS: '', NODE_DATA_DIR: join(root, name), NODE_NAME: name }, stdio: 'ignore' });
+  const httpsEnv = await tlsEnv(port);
+  const child = spawn(process.execPath, ['src/manual.js'], { cwd: new URL('../../server/', import.meta.url), env: { ...process.env, ...httpsEnv, NODE_PORT: String(port), NODE_HOST: '127.0.0.1', NODE_ADDRESS: '', NODE_DATA_DIR: join(root, name), NODE_NAME: name }, stdio: 'ignore' });
   child.nodePort = port; children.push(child);
   for (let i = 0; i < 100; i++) { try { await api(port, '/api/node/info'); return port; } catch { await pause(50); } }
   throw Error('Node gagal start');
@@ -36,6 +38,7 @@ try {
   const aInfo = await api(aPort, '/api/node/info');
   browser = await chromium.launch({ channel: 'chrome', headless: true, args: ['--use-fake-device-for-media-stream'] });
   const context = await browser.newContext({ permissions: ['microphone', 'camera'], viewport: { width: 1366, height: 900 } });
+  watchHttps(context, errors);
   await context.addInitScript(() => {
     window.testStreams = []; window.testPCs = [];
     const gum = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
@@ -45,7 +48,8 @@ try {
   });
   const a = await context.newPage(), b = await context.newPage();
   for (const page of [a, b]) { page.setDefaultTimeout(12000); page.on('pageerror', e => errors.push(e.message)); }
-  await a.goto(`http://127.0.0.1:${aPort}`); await b.goto(`http://127.0.0.1:${bPort}`);
+  await a.goto(browserUrl(aPort)); await b.goto(browserUrl(bPort));
+  await verifyHttps(a, aPort); await verifyHttps(b, bPort);
   await a.locator('.contact').filter({ hasText: 'Call-B' }).click(); await b.locator('.contact').filter({ hasText: 'Call-A' }).click();
   await a.getByRole('button', { name: 'Start voice call', exact: true }).click();
   await panel(b).getByRole('button', { name: 'Accept', exact: true }).waitFor();
@@ -103,7 +107,7 @@ try {
   await a.getByRole('button', { name: 'Chats', exact: true }).click();
   // Tab kedua tidak menerima undangan/stream atau mengambil sesi aktif.
   const extra = await context.newPage(); extra.setDefaultTimeout(12000);
-  await extra.goto(`http://127.0.0.1:${bPort}`); await extra.locator('.contact').filter({ hasText: 'Call-A' }).click();
+  await extra.goto(browserUrl(bPort)); await extra.locator('.contact').filter({ hasText: 'Call-A' }).click();
   await extra.waitForFunction(() => document.querySelector('button[aria-label="Start voice call"]')?.disabled);
   assert.equal(await extra.evaluate(() => window.testStreams.length), 0);
   const busy = await api(bPort, '/call/signal', { callId: randomUUID(), from: aInfo.id, to: bInfo.id, type: 'invite', mediaType: 'voice' });
@@ -140,7 +144,7 @@ try {
   // Izin pemanggil ditolak setelah peer menerima; track penerima harus dibersihkan.
   const deniedContext = await browser.newContext(); await deniedContext.grantPermissions([]);
   const denied = await deniedContext.newPage(); denied.setDefaultTimeout(12000); denied.on('pageerror', e => errors.push(e.message));
-  await denied.goto(`http://127.0.0.1:${aPort}`); await denied.locator('.contact').filter({ hasText: 'Call-B' }).click();
+  await denied.goto(browserUrl(aPort)); await denied.locator('.contact').filter({ hasText: 'Call-B' }).click();
   await denied.getByRole('button', { name: 'Start voice call', exact: true }).click(); await panel(b).getByRole('button', { name: 'Accept', exact: true }).click();
   await Promise.all([ended(denied), ended(b)]);
   await panel(denied).getByText('Izin mikrofon/kamera ditolak. Periksa izin situs pada browser.', { exact: true }).waitFor();

@@ -2,9 +2,10 @@ import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import { createServer } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import { randomUUID } from 'node:crypto';
 import { isIP, connect as connectSocket } from 'node:net';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -18,6 +19,16 @@ const host = process.env.NODE_HOST || '0.0.0.0';
 const advertised = process.env.NODE_ADDRESS || '';
 const validPort = p => Number.isInteger(p) && p > 0 && p <= 65535;
 if (!validPort(port) || (advertised && isIP(advertised) !== 4)) throw Error('NODE_PORT / NODE_ADDRESS tidak valid (gunakan IPv4).');
+const httpsEnabled = /^(true|1)$/i.test(process.env.NODE_HTTPS_ENABLED || 'false');
+const httpsPort = Number(process.env.NODE_HTTPS_PORT || 3443);
+let tlsOptions;
+if (httpsEnabled) {
+  if (!validPort(httpsPort) || httpsPort === port) throw Error('NODE_HTTPS_PORT harus 1–65535 dan berbeda dari NODE_PORT HTTP.');
+  const certPath = resolve(process.env.NODE_TLS_CERT || fileURLToPath(new URL('../certs/nexa-cert.pem', import.meta.url)));
+  const keyPath = resolve(process.env.NODE_TLS_KEY || fileURLToPath(new URL('../certs/nexa-key.pem', import.meta.url)));
+  try { tlsOptions = { cert: readFileSync(certPath), key: readFileSync(keyPath) }; }
+  catch (error) { throw Error(`HTTPS aktif tetapi sertifikat/key tidak dapat dibaca. Periksa NODE_TLS_CERT (${certPath}) dan NODE_TLS_KEY (${keyPath}): ${error.code}`); }
+}
 const dataDir = resolve(process.env.NODE_DATA_DIR || fileURLToPath(new URL('../data', import.meta.url)));
 mkdirSync(dataDir, { recursive: true });
 const db = new DatabaseSync(resolve(dataDir, 'node.sqlite'));
@@ -51,11 +62,18 @@ const validReply = r => {
 const statuses = new Map(); // Status selalu berdasarkan request aktual, tidak dipersist.
 const app = express();
 const http = createServer(app);
+let https;
+if (httpsEnabled) {
+  try { https = createHttpsServer(tlsOptions, app); }
+  catch (error) { throw Error(`Konfigurasi TLS tidak valid; periksa sertifikat dan pasangan private key: ${error.message}`); }
+}
 const origin = process.env.MANUAL_CLIENT_ORIGIN || 'http://localhost:5173';
 app.use(cors({ origin }));
 app.use(['/api/calls/signal', '/call/signal'], express.json({ limit: '64kb' }));
 app.use(express.json({ limit: '16kb' }));
 const io = new Server(http, { cors: { origin } });
+// Satu Engine.IO/Socket.IO: socket HTTP dan HTTPS berbagi room, owner dan call state.
+if (https) io.engine.attach(https, { path: '/socket.io' });
 const media = installMedia({ app, db, dataDir, uuid });
 const peers = () => db.prepare('SELECT * FROM peers').all().map(p => ({ ...p, ...(statuses.get(p.id) || { status: 'Offline', checkedAt: null }) }));
 function mark(id, connected) {
@@ -216,4 +234,17 @@ app.use((error, _req, res, _next) => {
 });
 http.listen(port, host, () => console.log(`NEXA ${nodeId} listening http://${host}:${port}`));
 http.on('error', error => { console.error(error.message); process.exit(1); });
-for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { clearInterval(heartbeat); io.close(); http.close(() => { db.close(); process.exit(0); }); });
+if (https) {
+  https.on('error', error => { console.error(`Listener HTTPS ${httpsPort}: ${error.message}`); process.exit(1); });
+  https.listen(httpsPort, host, () => console.log(`NEXA ${nodeId} browser HTTPS https://${host}:${httpsPort} (peer HTTP port ${port})`));
+}
+let stopping = false;
+for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, async () => {
+  if (stopping) return;
+  stopping = true;
+  clearInterval(heartbeat);
+  io.disconnectSockets(true);
+  await new Promise(done => io.close(done));
+  if (https) await new Promise(done => https.close(done));
+  db.close(); process.exit(0);
+});

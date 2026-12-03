@@ -85,6 +85,7 @@ export default function ManualApp() {
   const [typingPeers, setTypingPeers] = useState({});
   const [chatSearchOpen, setChatSearchOpen] = useState(false);
   const [chatSearch, setChatSearch] = useState('');
+  const [imagePreview, setImagePreview] = useState(null);
 
   const bottomRef = useRef(null);
   const wasConnectedRef = useRef(false);
@@ -700,7 +701,7 @@ export default function ManualApp() {
                             animate={{ opacity: 1, y: 0 }}
                             transition={{ duration: 0.18 }}
                           >
-                            <div className={`bubble ${isOwn ? 'own' : ''}`}>
+                            <div className={`bubble ${isOwn ? 'own' : ''} ${m.attachment ? 'has-media' : ''}`}>
                               {activeGroup && <strong className="group-sender">{activeGroup.members.find(member => member.id === m.from)?.name || m.from}</strong>}
                               {m.replyTo && (
                                 <div className="reply-quote">
@@ -708,7 +709,7 @@ export default function ManualApp() {
                                   <span>{m.replyTo.preview}</span>
                                 </div>
                               )}
-                              <MediaBubble message={m} />
+                              <MediaBubble message={m} onPreviewImage={setImagePreview} />
                               <div className={`msg-meta ${isFailed ? 'failed' : ''}`}>
                                 {!activeGroup?.left && (
                                   <button
@@ -1062,6 +1063,45 @@ export default function ManualApp() {
                     {busy ? 'Menghapus...' : 'Hapus Peer'}
                   </button>
                 </div>
+              </motion.div>
+            </motion.div>
+          )}
+          {imagePreview && (
+            <motion.div
+              className="modal-back"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
+              onClick={e => { if (e.target === e.currentTarget) setImagePreview(null); }}
+            >
+              <motion.div
+                className="modal lightbox-modal"
+                role="dialog"
+                aria-modal="true"
+                aria-label={`Preview ${imagePreview.name}`}
+                initial={{ opacity: 0, scale: 0.94 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.96 }}
+                transition={{ duration: 0.18 }}
+              >
+                <div className="modal-header">
+                  <div style={{ minWidth: 0 }}>
+                    <strong style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {imagePreview.name}
+                    </strong>
+                    {imagePreview.caption && <small className="muted">{imagePreview.caption}</small>}
+                  </div>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <a className="glass-btn sm" href={imagePreview.downloadUrl} download={imagePreview.name}>
+                      Unduh
+                    </a>
+                    <button type="button" className="icon-btn" aria-label="Tutup preview" onClick={() => setImagePreview(null)}>
+                      <X size={18} />
+                    </button>
+                  </div>
+                </div>
+                <img className="lightbox-img" src={imagePreview.url} alt={imagePreview.name} />
               </motion.div>
             </motion.div>
           )}

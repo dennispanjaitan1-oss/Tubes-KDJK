@@ -109,6 +109,8 @@ Buka tab **Network Monitor** untuk menjelaskan konsep P2P saat presentasi:
 
 ## 8. Keterbatasan Localhost & Secure Context
 
+Dukungan HTTPS opsional tersedia untuk HP/tablet: lihat [panduan HTTPS lokal](HANDOFF_HTTPS_SUPPORT.md). Contoh node B tetap memakai HTTP 3001 untuk peer, sementara tablet membuka `https://192.168.1.5:3444` dengan root CA mkcert yang sudah dipercaya. HTTP/HTTPS pasangan tersebut menggunakan node dan database yang sama.
+
 - **Mikrofon & Kamera (`getUserMedia`)** memerlukan *secure context*: akses aplikasi melalui **`http://localhost:3000`** di laptop pemilik node. Membuka `http://IP-LAN:3000` dari perangkat lain lewat HTTP biasa dapat ditolak browser untuk akses mikrofon/kamera.
 - **Alamat `127.0.0.1`** hanya berlaku lokal di laptop sendiri dan tidak boleh diberikan ke laptop lain.
 - Aplikasi dirancang untuk **jaringan praktikum tepercaya** (LAN/Hamachi) tanpa server TURN publik, tanpa enkripsi/autentikasi enterprise, dan tanpa penambahan anggota grup setelah grup dibuat.

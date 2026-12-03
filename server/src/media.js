@@ -72,7 +72,8 @@ export function installMedia({ app, db, dataDir, uuid }) {
     if (!a) return res.status(404).json({ error: 'Media tidak ditemukan.' });
     res.set('X-Content-Type-Options', 'nosniff');
     res.set('Content-Security-Policy', "sandbox; default-src 'none'");
-    if (req.query.inline === '1' && (a.kind === 'image' || a.kind === 'voice')) {
+    const inlineAllowed = a.kind === 'image' || a.kind === 'voice' || a.mime === 'application/pdf' || /^video\/(mp4|webm|ogg|quicktime)(;|$)/i.test(a.mime);
+    if (req.query.inline === '1' && inlineAllowed) {
       res.type(a.mime);
       res.sendFile(join(directory, a.internalName), e => { if (e) next(e); });
     } else res.download(join(directory, a.internalName), a.name, e => { if (e) next(e); });

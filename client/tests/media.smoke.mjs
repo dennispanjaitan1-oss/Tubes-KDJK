@@ -1,3 +1,4 @@
+import { tlsEnv, browserUrl, verifyHttps, watchHttps } from './https-support.mjs';
 // Chrome memakai mikrofon sintetis; tidak membuktikan mikrofon/Hamachi fisik.
 import { chromium } from '@playwright/test';
 import { spawn } from 'node:child_process';
@@ -19,7 +20,8 @@ async function api(port, path, body) {
 async function start(name) {
   const socket = createServer(); socket.listen(0, '127.0.0.1'); await once(socket, 'listening');
   const port = socket.address().port; await new Promise(r => socket.close(r));
-  const child = spawn(process.execPath, ['src/manual.js'], { cwd: new URL('../../server/', import.meta.url), env: { ...process.env, NODE_PORT: String(port), NODE_HOST: '127.0.0.1', NODE_ADDRESS: '', NODE_DATA_DIR: join(root, name), NODE_NAME: name }, stdio: 'ignore' });
+  const httpsEnv = await tlsEnv(port);
+  const child = spawn(process.execPath, ['src/manual.js'], { cwd: new URL('../../server/', import.meta.url), env: { ...process.env, ...httpsEnv, NODE_PORT: String(port), NODE_HOST: '127.0.0.1', NODE_ADDRESS: '', NODE_DATA_DIR: join(root, name), NODE_NAME: name }, stdio: 'ignore' });
   children.push(child);
   for (let i = 0; i < 100; i++) { try { await api(port, '/api/node/info'); return port; } catch { await pause(50); } }
   throw Error('Node gagal dijalankan');
@@ -29,6 +31,7 @@ try {
   const bInfo = await api(aPort, '/api/peers/connect', { host: '127.0.0.1', port: bPort });
   browser = await chromium.launch({ channel: 'chrome', headless: true, args: ['--use-fake-device-for-media-stream'] });
   const context = await browser.newContext({ permissions: ['microphone'], viewport: { width: 1366, height: 900 }, acceptDownloads: true });
+  watchHttps(context, errors);
   await context.addInitScript(() => {
     window.testStreams = [];
     const original = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
@@ -36,7 +39,8 @@ try {
   });
   const a = await context.newPage(), b = await context.newPage();
   for (const page of [a, b]) { page.setDefaultTimeout(12000); page.on('pageerror', e => errors.push(e.message)); }
-  await a.goto(`http://127.0.0.1:${aPort}`); await b.goto(`http://127.0.0.1:${bPort}`);
+  await a.goto(browserUrl(aPort)); await b.goto(browserUrl(bPort));
+  await verifyHttps(a, aPort); await verifyHttps(b, bPort);
   await a.locator('.contact').filter({ hasText: 'Media-B' }).click();
   await b.locator('.contact').filter({ hasText: 'Media-A' }).click();
   const send = () => a.getByRole('button', { name: 'Kirim pesan', exact: true }).click();
@@ -71,7 +75,7 @@ try {
   await a.locator('.contact').filter({ hasText: 'Media Group' }).click(); await b.locator('.contact').filter({ hasText: 'Media Group' }).click();
   await a.getByLabel('Pilih attachment').setInputFiles({ name: 'group.png', mimeType: 'image/png', buffer: png });
   await a.getByLabel('Caption gambar').fill('Caption grup final'); await send();
-  await b.locator('.attachment-download').filter({ hasText: 'group.png' }).waitFor();
+  await b.locator('.media-image[alt="group.png"]').waitFor();
   await b.locator('.bubble-text').filter({ hasText: 'Caption grup final' }).waitFor();
   await a.getByRole('button', { name: 'Record voice note' }).click(); await a.getByRole('button', { name: 'Stop recording', exact: true }).waitFor(); await pause(1100); await a.getByRole('button', { name: 'Stop recording', exact: true }).click(); await a.getByLabel('Preview voice note').waitFor(); await send(); await b.locator('.media-bubble audio').waitFor();
   await b.locator('.media-bubble audio').evaluate(async element => { await element.play(); });
@@ -88,7 +92,7 @@ try {
   // Penolakan permission browser nyata pada context terpisah (perangkat tetap sintetis).
   const denied = await browser.newContext(); await denied.grantPermissions([]);
   const deniedPage = await denied.newPage(); deniedPage.setDefaultTimeout(10000);
-  await deniedPage.goto(`http://127.0.0.1:${aPort}`); await deniedPage.locator('.contact').filter({ hasText: 'Media-B' }).click();
+  await deniedPage.goto(browserUrl(aPort)); await deniedPage.locator('.contact').filter({ hasText: 'Media-B' }).click();
   await deniedPage.getByRole('button', { name: 'Record voice note' }).click();
   await deniedPage.getByText('Izin mikrofon ditolak. Izinkan mikrofon melalui pengaturan situs untuk merekam.', { exact: true }).waitFor();
   await denied.close();
