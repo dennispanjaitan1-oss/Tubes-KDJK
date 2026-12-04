@@ -13,7 +13,9 @@ import {
   MessageCircle,
   Moon,
   Plus,
+  Pencil,
   Phone,
+  PhoneCall,
   Reply,
   Video,
   RotateCcw,
@@ -31,6 +33,9 @@ import CreateGroupModal from './components/CreateGroupModal.jsx';
 import MediaComposer, { MediaBubble } from './components/MediaComposer.jsx';
 import useCall from './useCall.js';
 import CallPanel from './components/CallPanel.jsx';
+import useGroupCall from './useGroupCall.js';
+import CallLog from './components/CallLog.jsx';
+import GroupCallPanel from './components/GroupCallPanel.jsx';
 
 async function api(path, body, binary) {
   const response = await fetch(path, {
@@ -52,6 +57,10 @@ function formatTime(iso) {
   return new Date(iso).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
 }
 
+function previewText(m) {
+  return m.deletedAt ? 'Pesan dihapus' : m.content;
+}
+
 function getInitials(name) {
   const parts = String(name || '').trim().split(/[\s\-_]+/).filter(Boolean);
   if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
@@ -64,6 +73,8 @@ export default function ManualApp() {
   const [node, setNode] = useState(null);
   const [peers, setPeers] = useState([]);
   const [groups, setGroups] = useState([]);
+  const groupCalls = useGroupCall(groups);
+  const callBusy = calls.active || calls.otherTabBusy || groupCalls.active || groupCalls.otherTabBusy;
   const [groupStats, setGroupStats] = useState(null);
   const [callHistory, setCallHistory] = useState([]);
   const [groupOpen, setGroupOpen] = useState(false);
@@ -82,6 +93,8 @@ export default function ManualApp() {
   const [profileBusy, setProfileBusy] = useState(false);
   const [peerToRemove, setPeerToRemove] = useState(null);
   const [replyingTo, setReplyingTo] = useState(null);
+  const [editing, setEditing] = useState(null);
+  const [messageToDelete, setMessageToDelete] = useState(null);
   const [typingPeers, setTypingPeers] = useState({});
   const [chatSearchOpen, setChatSearchOpen] = useState(false);
   const [chatSearch, setChatSearch] = useState('');
@@ -174,6 +187,20 @@ export default function ManualApp() {
       setLastMessages(prev => ({ ...prev, [`group:${msg.groupId}`]: msg }));
       setRevision(x => x + 1);
     });
+    socket.on('message:changed', ({ id, conversation, message }) => {
+      setLastMessages(prev => {
+        if (prev[conversation]?.id !== id) return prev;
+        const next = { ...prev };
+        if (message) next[conversation] = message; else delete next[conversation];
+        return next;
+      });
+      if (!message || message.deletedAt) {
+        setReplyingTo(current => current?.id === id ? null : current);
+        setEditing(current => current?.id === id ? null : current);
+        setMessageToDelete(current => current?.id === id ? null : current);
+      }
+      setRevision(x => x + 1);
+    });
     socket.on('message', msg => {
       if (msg && msg.from && msg.to) {
         const myId = nodeIdRef.current;
@@ -213,6 +240,8 @@ export default function ManualApp() {
     setMessages([]);
     setDraft('');
     setReplyingTo(null);
+    setEditing(null);
+    setMessageToDelete(null);
     setChatSearchOpen(false);
     setChatSearch('');
   }, [selected]);
@@ -330,6 +359,31 @@ export default function ManualApp() {
       toast.error('Gagal menyalin pesan.');
     }
   }
+  function warnUndelivered(names) {
+    if (names.length) toast.warning(`Belum sampai ke ${names.join(', ')}. Akan dikirim otomatis saat terhubung.`);
+  }
+  async function handleSaveEdit(event) {
+    event.preventDefault();
+    const content = editing?.content.trim();
+    if (!content || busy) return;
+    setBusy(true);
+    try {
+      const result = await api(`/api/messages/${editing.id}/edit`, { content });
+      setEditing(null);
+      warnUndelivered(result.undelivered);
+    } catch (e) { toast.error(e.message || 'Pesan gagal diedit.'); }
+    finally { setBusy(false); setRevision(x => x + 1); }
+  }
+  async function handleDeleteMessage(scope) {
+    setBusy(true);
+    try {
+      const result = await api(`/api/messages/${messageToDelete.id}/delete`, { scope });
+      setMessageToDelete(null);
+      toast.success(scope === 'me' ? 'Pesan dihapus untuk Anda.' : result.undelivered.length ? 'Pesan dihapus di sini.' : 'Pesan dihapus untuk semua orang.');
+      warnUndelivered(result.undelivered);
+    } catch (e) { toast.error(e.message || 'Pesan gagal dihapus.'); }
+    finally { setBusy(false); setRevision(x => x + 1); }
+  }
   function handleStartReply(m) {
     const senderName = m.from === node?.id
       ? (node?.name || 'Anda')
@@ -413,6 +467,7 @@ export default function ManualApp() {
 
   const navItems = [
     { id: 'chats', label: 'Chats', icon: MessageCircle, badge: localOnline },
+    { id: 'calls', label: 'Call Log', icon: PhoneCall },
     { id: 'peers', label: 'Peers', icon: Users },
     { id: 'monitor', label: 'Network Monitor', icon: Activity },
     { id: 'settings', label: 'Settings', icon: Settings }
@@ -455,10 +510,9 @@ export default function ManualApp() {
               );
             })}
           </nav>
-          <div className="rail-divider" />
           <motion.button
             type="button"
-            className="rail-btn"
+            className="rail-btn rail-theme"
             aria-label={dark ? 'Aktifkan Light Mode' : 'Aktifkan Dark Mode'}
             title={dark ? 'Light Mode' : 'Dark Mode'}
             onClick={toggleTheme}
@@ -518,7 +572,7 @@ export default function ManualApp() {
 
                 {/* Conversation List */}
                 <div className="contact-list">
-                  {filteredGroups.map(g => <button key={g.id} type="button" className={`contact ${selected === `group:${g.id}` ? 'active' : ''}`} onClick={() => setSelected(`group:${g.id}`)}><div className="avatar"><Users size={20} /></div><div className="person"><div className="person-top"><strong>{g.name}</strong></div><span className="person-preview">{g.left ? 'Anda sudah keluar · riwayat' : `${g.members.filter(m => !m.left).length} anggota`}{lastMessages[`group:${g.id}`] ? ` · ${lastMessages[`group:${g.id}`].content}` : ''}</span></div></button>)}
+                  {filteredGroups.map(g => <button key={g.id} type="button" className={`contact ${selected === `group:${g.id}` ? 'active' : ''}`} onClick={() => setSelected(`group:${g.id}`)}><div className="avatar"><Users size={20} /></div><div className="person"><div className="person-top"><strong>{g.name}</strong></div><span className="person-preview">{g.left ? 'Anda sudah keluar · riwayat' : `${g.members.filter(m => !m.left).length} anggota`}{lastMessages[`group:${g.id}`] ? ` · ${previewText(lastMessages[`group:${g.id}`])}` : ''}</span></div></button>)}
                   {filteredPeers.length === 0 ? (
                     <div className="empty-hint">
                       {peers.length === 0
@@ -554,7 +608,7 @@ export default function ManualApp() {
                             </div>
                             <span className="person-preview">
                               {lastMsg
-                                ? lastMsg.content
+                                ? previewText(lastMsg)
                                 : `${peer.host}:${peer.port} · ${online ? 'Connected' : 'Offline'}`}
                             </span>
                           </div>
@@ -655,9 +709,10 @@ export default function ManualApp() {
                           Kirim Ulang Metadata
                         </button>
                       )}
+                      {activeGroup && !activeGroup.left && <button type="button" className="icon-btn" aria-label="Start group video call" title="Mulai / gabung video call grup" disabled={!groupCalls.ready || callBusy} onClick={() => groupCalls.start(activeGroup.id)}><Video size={18} /></button>}
                       {activeGroup && !activeGroup.left && <button className="glass-btn sm" disabled={busy || !localOnline} onClick={handleLeaveGroup}>Leave Group</button>}
-                      {activePeer && <button className="icon-btn" aria-label="Start voice call" title={calls.otherTabBusy ? 'Panggilan sedang aktif di tab lain' : 'Voice call'} disabled={!calls.ready || calls.active || calls.otherTabBusy} onClick={() => calls.start(activePeer)}><Phone size={18} /></button>}
-                      {activePeer && <button className="icon-btn" aria-label="Start video call" title={calls.otherTabBusy ? 'Panggilan sedang aktif di tab lain' : 'Video call'} disabled={!calls.ready || calls.active || calls.otherTabBusy} onClick={() => calls.start(activePeer, 'video')}><Video size={18} /></button>}
+                      {activePeer && <button className="icon-btn" aria-label="Start voice call" title={calls.otherTabBusy ? 'Panggilan sedang aktif di tab lain' : 'Voice call'} disabled={!calls.ready || callBusy} onClick={() => calls.start(activePeer)}><Phone size={18} /></button>}
+                      {activePeer && <button className="icon-btn" aria-label="Start video call" title={calls.otherTabBusy ? 'Panggilan sedang aktif di tab lain' : 'Video call'} disabled={!calls.ready || callBusy} onClick={() => calls.start(activePeer, 'video')}><Video size={18} /></button>}
                     </header>
 
                     {chatSearchOpen && (
@@ -709,9 +764,31 @@ export default function ManualApp() {
                                   <span>{m.replyTo.preview}</span>
                                 </div>
                               )}
-                              <MediaBubble message={m} onPreviewImage={setImagePreview} />
+                              {m.deletedAt ? (
+                                <div className="bubble-text message-deleted">Pesan dihapus</div>
+                              ) : editing?.id === m.id ? (
+                                <form className="message-edit" onSubmit={handleSaveEdit}>
+                                  <textarea
+                                    className="glass-input"
+                                    aria-label="Edit pesan"
+                                    rows={3}
+                                    maxLength={4000}
+                                    autoFocus
+                                    value={editing.content}
+                                    onChange={e => setEditing({ ...editing, content: e.target.value })}
+                                    onKeyDown={e => {
+                                      if (e.key === 'Escape') setEditing(null);
+                                      if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) handleSaveEdit(e);
+                                    }}
+                                  />
+                                  <div>
+                                    <button type="button" className="glass-btn sm" onClick={() => setEditing(null)}>Batal</button>
+                                    <button type="submit" className="glass-btn sm primary" disabled={busy || !localOnline || !editing.content.trim()}>Simpan</button>
+                                  </div>
+                                </form>
+                              ) : <MediaBubble message={m} onPreviewImage={setImagePreview} />}
                               <div className={`msg-meta ${isFailed ? 'failed' : ''}`}>
-                                {!activeGroup?.left && (
+                                {!activeGroup?.left && !m.deletedAt && (
                                   <button
                                     type="button"
                                     className="msg-action-btn"
@@ -722,7 +799,7 @@ export default function ManualApp() {
                                     <Reply size={12} />
                                   </button>
                                 )}
-                                {!m.attachment && (
+                                {!m.attachment && !m.deletedAt && (
                                   <button
                                     type="button"
                                     className="msg-action-btn"
@@ -733,9 +810,32 @@ export default function ManualApp() {
                                     <Copy size={11} />
                                   </button>
                                 )}
+                                {isOwn && !m.attachment && !m.deletedAt && !activeGroup?.left && (
+                                  <button
+                                    type="button"
+                                    className="msg-action-btn"
+                                    aria-label="Ubah pesan"
+                                    title="Edit"
+                                    disabled={busy || !localOnline}
+                                    onClick={() => setEditing({ id: m.id, content: m.content })}
+                                  >
+                                    <Pencil size={11} />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="msg-action-btn"
+                                  aria-label="Hapus pesan"
+                                  title="Hapus"
+                                  disabled={busy || !localOnline}
+                                  onClick={() => setMessageToDelete(m)}
+                                >
+                                  <Trash2 size={11} />
+                                </button>
+                                {m.editedAt && !m.deletedAt && <span>diedit</span>}
                                 <span>{formatTime(m.timestamp)}</span>
-                                {activeGroup && isOwn && <span>{m.status === 'pending' ? 'Mengirim ke peer langsung' : `${m.deliveries.filter(d => d.ok).length}/${m.deliveries.length} ACK peer langsung`}</span>}
-                                {isOwn && (
+                                {activeGroup && isOwn && !m.deletedAt && <span>{m.status === 'pending' ? 'Mengirim ke peer langsung' : `${m.deliveries.filter(d => d.ok).length}/${m.deliveries.length} ACK peer langsung`}</span>}
+                                {isOwn && !m.deletedAt && (
                                   <>
                                     {isPending && <Clock size={12} title="Mengirim" />}
                                     {m.status === 'delivered' && (
@@ -745,7 +845,7 @@ export default function ManualApp() {
                                   </>
                                 )}
                                 {!isOwn && <Check size={12} title="Diterima" />}
-                                {!activeGroup && isOwn && (isFailed || isPending) && (
+                                {!activeGroup && isOwn && !m.deletedAt && (isFailed || isPending) && (
                                   <button
                                     type="button"
                                     className="retry-btn"
@@ -776,7 +876,7 @@ export default function ManualApp() {
                           </button>
                         </div>
                       )}
-                      <MediaComposer key={selected} draft={draft} onDraft={handleDraftChange} onText={() => handleSend()} onMedia={handleMedia} busy={busy} disabled={!localOnline || Boolean(activeGroup?.left)} recordingBlocked={calls.active || calls.otherTabBusy} />
+                      <MediaComposer key={selected} draft={draft} onDraft={handleDraftChange} onText={() => handleSend()} onMedia={handleMedia} busy={busy} disabled={!localOnline || Boolean(activeGroup?.left)} recordingBlocked={callBusy} />
                       <div className="composer-note">
                         {activeGroup ? (activeGroup.left ? 'Anda sudah keluar. Riwayat lokal tetap tersedia.' : 'ACK hanya dari peer langsung, bukan seluruh anggota. Forwarding memakai UUID sama dan TTL.') : 'Delivered berarti ACK diterima dari node tujuan; bukan tanda pesan dibaca.'}
                       </div>
@@ -900,6 +1000,22 @@ export default function ManualApp() {
             </motion.section>
           )}
 
+          {tab === 'calls' && (
+            <CallLog
+              history={callHistory}
+              peers={peers}
+              groups={groups}
+              canCall={calls.ready && !callBusy}
+              canGroupCall={groupCalls.ready && !callBusy}
+              onCall={calls.start}
+              onGroupCall={groupCalls.start}
+              onOpenChat={id => {
+                setSelected(id);
+                setTab('chats');
+              }}
+            />
+          )}
+
           {tab === 'monitor' && (
             <NetworkMonitor
               node={node}
@@ -996,18 +1112,8 @@ export default function ManualApp() {
               <div className="glass-card">
                 <strong style={{ display: 'block', marginBottom: 6 }}>Cakupan Mode Manual P2P</strong>
                 <p className="muted" style={{ margin: 0, fontSize: 13, lineHeight: 1.6 }}>
-                  Teks, file/gambar (maksimum 10 MiB), dan voice note (maksimum 2 menit) tersedia untuk private chat dan grup. Voice/video call pribadi memakai WebRTC dengan signaling HTTP antarnode, tanpa TURN default. Mikrofon/kamera memerlukan localhost atau HTTPS. Group call dan rekaman panggilan tidak tersedia.
+                  Teks, file/gambar (maksimum 10 MiB), dan voice note (maksimum 2 menit) tersedia untuk private chat dan grup. Voice/video call pribadi memakai WebRTC dengan signaling HTTP antarnode, tanpa TURN default. Mikrofon/kamera memerlukan localhost atau HTTPS. Video call grup memakai koneksi mesh (setiap peserta harus saling Connect Peer); kualitas turun otomatis saat peserta bertambah. Riwayat panggilan tersedia di menu Call Log; rekaman panggilan tidak tersedia.
                 </p>
-              </div>
-              <div className="glass-card call-history">
-                <strong>Riwayat panggilan</strong>
-                <p className="muted">100 sesi terbaru, tersimpan lokal. Durasi dihitung sejak WebRTC tersambung.</p>
-                {!callHistory.length && <p>Belum ada panggilan.</p>}
-                {callHistory.map(item => <div className="call-history-row" key={item.callId}>
-                  <strong>{item.peerName} · {item.direction === 'incoming' ? 'Masuk' : 'Keluar'} · {item.mediaType}</strong>
-                  <span>{new Date(item.startedAt).toLocaleString('id-ID')} · {({ ended: 'Selesai', declined: 'Ditolak', failed: 'Gagal', missed: 'Tidak terjawab', cancelled: 'Dibatalkan', ringing: 'Memanggil', connected: 'Terhubung' })[item.status] || item.status}</span>
-                  <small>{!item.endedAt ? 'Sedang berlangsung' : item.durationSeconds == null ? 'Durasi tidak tersedia (node terhenti)' : `Durasi ${Math.round(item.durationSeconds)} detik`}</small>
-                </div>)}
               </div>
             </motion.section>
           )}
@@ -1015,6 +1121,7 @@ export default function ManualApp() {
 
         <AnimatePresence>
           {calls.call && <CallPanel controller={calls} />}
+          {groupCalls.call && <GroupCallPanel controller={groupCalls} groupName={groups.find(g => g.id === groupCalls.call.groupId)?.name || 'Grup'} />}
           {groupOpen && <CreateGroupModal peers={peers} localOnline={localOnline} onClose={() => setGroupOpen(false)} onCreate={handleCreateGroup} />}
           {connectOpen && (
             <ConnectPeerModal
@@ -1023,6 +1130,42 @@ export default function ManualApp() {
               onClose={() => setConnectOpen(false)}
               onConnect={handleConnectPeer}
             />
+          )}
+          {messageToDelete && (
+            <motion.div
+              className="modal-back"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
+              onClick={e => { if (e.target === e.currentTarget && !busy) setMessageToDelete(null); }}
+            >
+              <motion.div
+                className="modal"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="delete-message-title"
+                initial={{ opacity: 0, scale: 0.95 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.96 }}
+                transition={{ duration: 0.18 }}
+              >
+                <div className="modal-header">
+                  <h2 id="delete-message-title">Hapus Pesan?</h2>
+                  <button type="button" className="icon-btn" aria-label="Tutup" onClick={() => setMessageToDelete(null)} disabled={busy}>
+                    <X size={18} />
+                  </button>
+                </div>
+                <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.6 }}>Pesan yang dihapus tidak dapat dikembalikan.</p>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 10, marginTop: 6 }}>
+                  <button type="button" className="glass-btn" onClick={() => setMessageToDelete(null)} disabled={busy}>Batal</button>
+                  <button type="button" className="glass-btn danger" onClick={() => handleDeleteMessage('me')} disabled={busy}>Hapus untuk saya</button>
+                  {messageToDelete.from === node?.id && !messageToDelete.deletedAt && !activeGroup?.left && (
+                    <button type="button" className="glass-btn danger" onClick={() => handleDeleteMessage('all')} disabled={busy}>Hapus untuk semua</button>
+                  )}
+                </div>
+              </motion.div>
+            </motion.div>
           )}
           {peerToRemove && (
             <motion.div

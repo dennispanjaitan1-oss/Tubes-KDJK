@@ -224,3 +224,80 @@ test('grup P2P: metadata, forwarding, TTL, dedup restart, nonanggota dan leave',
   const missing = await api(b, `/api/groups/${partial.body.group.id}/resend-hello`, {});
   assert.equal(missing.body.deliveries.find(d => d.peerId === c.info.id).ok, false);
 });
+
+test('edit dan hapus pesan: pribadi, grup berantai, antrean offline dan hak akses', { timeout: 60000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'nexa-changes-'));
+  const nodes = await Promise.all(['A', 'B', 'C'].map(async name => ({ name, port: await freePort(), dir: join(root, name) })));
+  const [a, b, c] = nodes;
+  t.after(async () => { await Promise.all(nodes.map(stop)); rmSync(root, { recursive: true, force: true }); });
+  await Promise.all(nodes.map(start));
+  for (const [from, to] of [[a, b], [a, c], [b, c]]) assert.equal((await api(from, '/api/peers/connect', { host: '127.0.0.1', port: to.port })).status, 200);
+  const eventually = async check => { for (let i = 0; i < 300; i++) { if (await check()) return; await pause(50); } assert.fail('Kondisi tidak tercapai'); };
+  const at = async (n, peer, id) => (await api(n, `/api/messages?peer=${peer.info.id}`)).body.find(m => m.id === id);
+  const send = async (n, to, content, extra = {}) => (await api(n, '/api/messages', { to: to.info.id, content, ...extra })).body;
+  const edit = (n, id, content) => api(n, `/api/messages/${id}/edit`, { content });
+  const del = (n, id, scope) => api(n, `/api/messages/${id}/delete`, { scope });
+  // Edit pribadi, kutipan ikut berubah, dan kiriman ulang versi lama tetap duplikat.
+  const m = await send(a, b, 'lama');
+  const reply = await send(b, a, 'balas', { replyTo: { id: m.id, senderName: 'A', preview: 'lama' } });
+  assert.deepEqual((await edit(a, m.id, 'baru')).body.undelivered, []);
+  assert.equal((await at(b, a, m.id)).content, 'baru');
+  assert.ok((await at(b, a, m.id)).editedAt);
+  assert.equal((await at(a, b, reply.id)).replyTo.preview, 'baru');
+  assert.equal((await api(b, '/message', m)).body.duplicate, true);
+  assert.equal((await at(b, a, m.id)).content, 'baru');
+  // Hanya pengirim yang boleh mengubah.
+  assert.equal((await edit(b, m.id, 'bajak')).status, 403);
+  assert.equal((await del(b, m.id, 'all')).status, 403);
+  const forged = { id: m.id, from: c.info.id, groupId: '', via: c.info.id, ttl: 7, version: 99, content: 'bajak', deleted: false, at: new Date().toISOString() };
+  assert.equal((await api(b, '/message/change', forged)).status, 403);
+  assert.equal((await edit(a, m.id, ' ')).status, 400);
+  // Hapus untuk saya hanya lokal.
+  assert.equal((await del(b, m.id, 'me')).status, 200);
+  assert.equal(await at(b, a, m.id), undefined);
+  assert.equal((await at(a, b, m.id)).content, 'baru');
+  assert.equal((await api(b, '/message', m)).body.duplicate, true);
+  assert.equal(await at(b, a, m.id), undefined);
+  // Peer offline: perubahan antre, bertahan setelah restart, dan file ikut hilang.
+  const second = await send(a, b, 'kedua');
+  const bytes = Buffer.from('rahasia');
+  const metadata = { to: b.info.id, content: 'x.txt', attachment: { name: 'x.txt', mime: 'text/plain', kind: 'file', size: bytes.length } };
+  const upload = await fetch(`http://127.0.0.1:${a.port}/api/messages`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-Nexa-Message': encodeURIComponent(JSON.stringify(metadata)) }, body: bytes });
+  const file = await upload.json();
+  assert.equal(file.status, 'delivered');
+  assert.equal((await edit(a, file.id, 'y.txt')).status, 409);
+  await stop(b);
+  const failed = (await send(a, b, 'belum sampai')).message;
+  assert.equal(failed.status, 'failed');
+  assert.deepEqual((await edit(a, failed.id, 'sudah diedit')).body.undelivered, ['B']);
+  assert.deepEqual((await edit(a, second.id, 'kedua baru')).body.undelivered, ['B']);
+  assert.deepEqual((await del(a, file.id, 'all')).body.undelivered, ['B']);
+  await stop(a); await start(a); await start(b);
+  await eventually(async () => (await at(b, a, second.id)).content === 'kedua baru' && (await at(b, a, file.id)).deletedAt);
+  assert.equal((await at(b, a, file.id)).attachment, undefined);
+  assert.deepEqual(readdirSync(join(b.dir, 'media')), []);
+  assert.equal((await api(b, `/api/media/${file.id}`)).status, 404);
+  assert.equal((await api(a, '/api/messages', { id: failed.id, to: b.info.id, content: 'sudah diedit' })).body.status, 'delivered');
+  assert.equal((await at(b, a, failed.id)).content, 'sudah diedit');
+  assert.equal((await edit(a, file.id, 'hidup lagi')).status, 409);
+  // Grup tanpa edge A-C: perubahan diteruskan lewat B.
+  const g = (await api(a, '/api/groups', { name: 'G', memberIds: [b.info.id, c.info.id] })).body.group;
+  for (const [n, other] of [[a, c], [c, a]]) {
+    const fixture = new DatabaseSync(join(n.dir, 'node.sqlite'));
+    fixture.prepare('DELETE FROM peers WHERE id=?').run(other.info.id); fixture.close();
+  }
+  const inGroup = async (n, id) => (await api(n, `/api/groups/${g.id}/messages`)).body.find(x => x.id === id);
+  const gm = (await api(a, `/api/groups/${g.id}/messages`, { content: 'grup' })).body;
+  await eventually(() => inGroup(c, gm.id));
+  assert.equal((await edit(a, gm.id, 'grup baru')).status, 200);
+  await eventually(async () => (await inGroup(c, gm.id)).content === 'grup baru');
+  assert.equal((await del(c, gm.id, 'all')).status, 403);
+  assert.equal((await del(a, gm.id, 'all')).status, 200);
+  await eventually(async () => (await inGroup(c, gm.id)).deletedAt);
+  assert.equal((await inGroup(c, gm.id)).content, '');
+  // Perubahan yang mendahului pesannya tetap berlaku.
+  const early = { id: randomUUID(), groupId: g.id, from: a.info.id, via: b.info.id, content: 'awal', timestamp: new Date().toISOString(), ttl: 0 };
+  assert.equal((await api(c, '/message/change', { id: early.id, from: a.info.id, groupId: g.id, via: b.info.id, ttl: 0, version: 1, content: 'akhir', deleted: false, at: early.timestamp })).status, 200);
+  assert.equal((await api(c, '/group/message', early)).status, 200);
+  assert.equal((await inGroup(c, early.id)).content, 'akhir');
+});

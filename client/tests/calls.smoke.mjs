@@ -148,6 +148,9 @@ try {
   await denied.getByRole('button', { name: 'Start voice call', exact: true }).click(); await panel(b).getByRole('button', { name: 'Accept', exact: true }).click();
   await Promise.all([ended(denied), ended(b)]);
   await panel(denied).getByText('Izin mikrofon/kamera ditolak. Periksa izin situs pada browser.', { exact: true }).waitFor();
+  // Peer menerima alasan spesifik, bukan "Panggilan gagal pada peer".
+  await panel(b).getByText('Peer menolak izin mikrofon/kamera.', { exact: true }).waitFor();
+  assert.equal((await api(bPort, '/api/calls/history'))[0].reason, 'media-permission');
   await clean(b); await deniedContext.close();
   console.log('PASS cancel, simultaneous calls, denied permission and remote cleanup');
   // Timeout real 45 detik; tidak memalsukan status atau waktu backend.
@@ -169,7 +172,7 @@ try {
   const restartedPort = await start('Call-B');
   const persisted = await api(restartedPort, '/api/calls/history');
   assert.ok(persisted.some(h => h.mediaType === 'video' && h.reason === 'peer-removed'));
-  await a.getByRole('button', { name: 'Settings', exact: true }).click();
+  await a.getByRole('button', { name: 'Call Log', exact: true }).click();
   await a.locator('.call-history').getByText('Riwayat panggilan', { exact: true }).waitFor();
   assert.ok(await a.locator('.call-history-row').count() >= 4);
   console.log('PASS actual timeout, browser unavailable, peer offline; no remaining media streams or JS errors');
