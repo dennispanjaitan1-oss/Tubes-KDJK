@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 // Semua data lokal. Tidak ada host grup, discovery, atau sinkronisasi offline.
-export function installGroups({ app, db, io, nodeId, name, getName, peers, request, uuid, wrap, media, changes }) {
+export function installGroups({ app, db, io, nodeId, name, getName, peers, request, uuid, wrap, media }) {
   const MAX_TTL = 8;
   db.exec(`CREATE TABLE IF NOT EXISTS chat_groups (id TEXT PRIMARY KEY, name TEXT, creator TEXT, createdAt TEXT);
     CREATE TABLE IF NOT EXISTS group_members (groupId TEXT, id TEXT, name TEXT, PRIMARY KEY(groupId,id));
@@ -37,7 +37,6 @@ export function installGroups({ app, db, io, nodeId, name, getName, peers, reque
     const m = db.prepare('SELECT * FROM group_messages WHERE id=?').get(id);
     return m ? media.decorate({ ...m, deliveries: JSON.parse(m.deliveries), replyTo: parseReply(m.replyTo) }) : null;
   };
-  const sending = new Set();
   const emitGroups = () => io.emit('groups', allGroups());
   function log(text) {
     stats.log.push({ timestamp: new Date().toISOString(), text });
@@ -73,7 +72,7 @@ export function installGroups({ app, db, io, nodeId, name, getName, peers, reque
     for (const d of deliveries) log(`${m.id}: ${nodeId.slice(0, 8)} → ${d.name}, TTL ${m.ttl - 1}, ${d.ok ? 'ACK' : 'gagal'}`);
     const status = originating ? (deliveries.length && deliveries.every(d => d.ok) ? 'direct-acked' : deliveries.some(d => d.ok) ? 'partial' : 'failed') : 'received';
     db.prepare('UPDATE group_messages SET status=?, deliveries=? WHERE id=?').run(status, JSON.stringify(deliveries), m.id);
-    if (!changes().hidden(m.id)) io.emit('group:message', message(m.id));
+    io.emit('group:message', message(m.id));
     return deliveries;
   }
   app.get('/api/groups', (_req, res) => res.json(allGroups()));
@@ -109,12 +108,11 @@ export function installGroups({ app, db, io, nodeId, name, getName, peers, reque
   });
   app.get('/api/groups/:id/messages', (req, res) => {
     if (!group(req.params.id)) return res.status(404).json({ error: 'Grup tidak ditemukan.' });
-    res.json(db.prepare('SELECT id FROM group_messages WHERE groupId=? AND id NOT IN (SELECT id FROM hidden_messages) ORDER BY timestamp,rowid').all(req.params.id).map(m => message(m.id)));
+    res.json(db.prepare('SELECT id FROM group_messages WHERE groupId=? ORDER BY timestamp,rowid').all(req.params.id).map(m => message(m.id)));
   });
   function insert(m, status, bytes) {
     const replyJson = m.replyTo ? JSON.stringify(m.replyTo) : null;
     media.persist(m, bytes, () => db.prepare('INSERT INTO group_messages (id, groupId, "from", content, timestamp, ttl, status, deliveries, replyTo) VALUES (?,?,?,?,?,?,?,?,?)').run(m.id, m.groupId, m.from, m.content, m.timestamp, m.ttl, status, '[]', replyJson));
-    changes().apply(m.id, m.from, m.groupId);
     io.emit('group:message', message(m.id));
   }
   app.post('/api/groups/:id/messages', wrap(async (req, res) => {
@@ -127,8 +125,7 @@ export function installGroups({ app, db, io, nodeId, name, getName, peers, reque
     if (typeof content !== 'string' || !content.trim() || content.length > 4000) return res.status(400).json({ error: 'Pesan harus 1–4000 karakter.' });
     const m = { id: randomUUID(), groupId: g.id, from: nodeId, content, timestamp: new Date().toISOString(), ttl: MAX_TTL, attachment: req.body.attachment, ...(replyTo ? { replyTo } : {}) };
     insert(m, 'pending', req.mediaBytes);
-    sending.add(m.id);
-    try { await forward(m, null, true); } finally { sending.delete(m.id); }
+    await forward(m, null, true);
     res.json(message(m.id));
   }));
   app.post('/group/message', (req, res) => {
@@ -139,7 +136,7 @@ export function installGroups({ app, db, io, nodeId, name, getName, peers, reque
     const g = group(m.groupId);
     if (!member(g, nodeId) || !member(g, m.from) || !member(g, m.via) || !known(m.via)) return res.status(403).json({ error: 'Grup/anggota/peer pengirim tidak dikenal atau sudah keluar.' });
     const old = message(m.id);
-    if (old && (!['groupId', 'from', 'timestamp'].every(k => old[k] === m[k]) || !changes().touched(old) && (old.content !== m.content || !media.same(old, m)))) return res.status(409).json({ error: 'UUID pesan memiliki isi berbeda.' });
+    if (old && (!['groupId', 'from', 'content', 'timestamp'].every(k => old[k] === m[k]) || !media.same(old, m))) return res.status(409).json({ error: 'UUID pesan memiliki isi berbeda.' });
     if (old) { stats.duplicates++; log(`${m.id}: duplikat diabaikan`); return res.json({ ok: true, id: m.id, duplicate: true }); }
     insert({ ...m, ...(replyTo ? { replyTo } : {}) }, 'received', req.mediaBytes);
     // ACK setelah simpan, sebelum forward: siklus A-B-C tidak saling menunggu.
@@ -172,5 +169,4 @@ export function installGroups({ app, db, io, nodeId, name, getName, peers, reque
     res.json({ ok: true, id: e.id });
     if (!old) forwardLeave(e, e.via).catch(error => log(`Leave gagal: ${error.message}`));
   });
-  return { group, member, message, targets, sending };
 }

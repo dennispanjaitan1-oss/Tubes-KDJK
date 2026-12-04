@@ -84,7 +84,7 @@ Jangan mematikan firewall secara keseluruhan. Buat rule khusus port praktikum:
   - Buka private chat → klik **Phone** atau **Video**.
   - Di laptop tujuan klik **Accept** dan izinkan mikrofon/kamera.
   - Uji **Mute**, **Camera off/on**, **Minimize** (untuk membuka chat/Network Monitor saat panggilan berlangsung), lalu **End call**.
-  - Periksa **Call Log → Riwayat panggilan**: arah, voice/video, waktu, status, dan durasi sejak media terhubung. Riwayat tetap ada setelah restart; durasi sesi yang terputus karena restart node ditandai tidak diketahui.
+  - Periksa **Settings → Riwayat panggilan**: arah, voice/video, waktu, status, dan durasi sejak media terhubung. Riwayat tetap ada setelah restart; durasi sesi yang terputus karena restart node ditandai tidak diketahui.
 
 ---
 

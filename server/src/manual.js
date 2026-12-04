@@ -12,9 +12,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { Server } from 'socket.io';
 import { installGroups } from './groups.js';
 import { installMedia } from './media.js';
-import { installMessageChanges } from './messageChanges.js';
 import { installCalls } from './calls.js';
-import { installGroupCalls } from './groupCalls.js';
 
 const port = Number(process.env.NODE_PORT || 3000);
 const host = process.env.NODE_HOST || '0.0.0.0';
@@ -61,7 +59,6 @@ const validReply = r => {
   if (typeof r !== 'object' || !uuid(r.id) || typeof r.senderName !== 'string' || typeof r.preview !== 'string') return false;
   return { id: r.id, senderName: r.senderName.slice(0, 80), preview: r.preview.slice(0, 140) };
 };
-let changes; // Edit/hapus pesan; dipasang setelah grup.
 const statuses = new Map(); // Status selalu berdasarkan request aktual, tidak dipersist.
 const app = express();
 const http = createServer(app);
@@ -72,7 +69,7 @@ if (httpsEnabled) {
 }
 const origin = process.env.MANUAL_CLIENT_ORIGIN || 'http://localhost:5173';
 app.use(cors({ origin }));
-app.use(['/api/calls/signal', '/call/signal', '/api/group-calls/signal', '/group-call/signal'], express.json({ limit: '64kb' }));
+app.use(['/api/calls/signal', '/call/signal'], express.json({ limit: '64kb' }));
 app.use(express.json({ limit: '16kb' }));
 const io = new Server(http, { cors: { origin } });
 // Satu Engine.IO/Socket.IO: socket HTTP dan HTTPS berbagi room, owner dan call state.
@@ -95,7 +92,7 @@ async function request(peer, path, body) {
     signal: AbortSignal.timeout(body?.attachment ? 30000 : 4000), redirect: 'error'
   });
   const result = await response.json();
-  if (!response.ok) throw Object.assign(Error(result.error || `HTTP ${response.status}`), { status: response.status });
+  if (!response.ok) throw Error(result.error || `HTTP ${response.status}`);
   return result;
 }
 // OS memilih interface yang benar untuk tujuan LAN/Hamachi; NODE_ADDRESS bisa mengoverride.
@@ -144,12 +141,10 @@ app.post('/hello', (req, res) => {
 });
 const decorateMessage = row => row ? media.decorate({ ...row, replyTo: parseReply(row.replyTo) }) : null;
 const getMessage = id => decorateMessage(db.prepare('SELECT * FROM messages WHERE id=?').get(id));
-// Pesan yang sudah diedit/dihapus tetap dianggap pesan yang sama saat dikirim ulang.
-const sameMessage = (a, b) => ['id', 'from', 'to', 'timestamp'].every(k => a[k] === b[k]) && (changes.touched(a) || a.content === b.content && media.same(a, b));
+const sameMessage = (a, b) => ['id', 'from', 'to', 'content', 'timestamp'].every(k => a[k] === b[k]) && media.same(a, b);
 function insertMessage(m, status, bytes) {
   const replyJson = m.replyTo ? JSON.stringify(m.replyTo) : null;
   media.persist(m, bytes, () => db.prepare('INSERT INTO messages (id, "from", "to", content, timestamp, status, replyTo) VALUES (?, ?, ?, ?, ?, ?, ?)').run(m.id, m.from, m.to, m.content, m.timestamp, status, replyJson));
-  changes.apply(m.id, m.from);
   io.emit('message', getMessage(m.id));
 }
 app.post('/message', (req, res) => {
@@ -163,7 +158,7 @@ app.post('/message', (req, res) => {
   mark(m.from, true);
   res.json({ ok: true, id: m.id, duplicate: Boolean(old) });
 });
-app.get('/api/messages', (req, res) => res.json(db.prepare('SELECT * FROM messages WHERE ("from"=? OR "to"=?) AND id NOT IN (SELECT id FROM hidden_messages) ORDER BY timestamp, rowid').all(String(req.query.peer || ''), String(req.query.peer || '')).map(decorateMessage)));
+app.get('/api/messages', (req, res) => res.json(db.prepare('SELECT * FROM messages WHERE "from"=? OR "to"=? ORDER BY timestamp, rowid').all(String(req.query.peer || ''), String(req.query.peer || '')).map(decorateMessage)));
 const sending = new Set();
 app.post('/api/messages', wrap(async (req, res) => {
   media.prepare(req);
@@ -173,7 +168,6 @@ app.post('/api/messages', wrap(async (req, res) => {
   const peer = db.prepare('SELECT * FROM peers WHERE id=?').get(to);
   if (!peer) return res.status(404).json({ error: 'Peer belum ditambahkan.' });
   let m = getMessage(id);
-  if (m && (m.deletedAt || changes.hidden(id))) return res.status(409).json({ error: 'Pesan sudah dihapus.' });
   if (m && req.body.attachment && !media.same(m, req.body)) return res.status(409).json({ error: 'UUID attachment berbeda.' });
   if (m && (m.from !== nodeId || m.to !== to || m.content !== content)) return res.status(409).json({ error: 'ID sudah digunakan.' });
   if (m?.status === 'delivered') return res.json(m);
@@ -181,7 +175,6 @@ app.post('/api/messages', wrap(async (req, res) => {
   if (!m) { insertMessage({ id, from: nodeId, to, content, timestamp: new Date().toISOString(), attachment: req.body.attachment, ...(replyTo ? { replyTo } : {}) }, 'pending', req.mediaBytes); m = getMessage(id); }
   sending.add(id);
   try {
-    await changes.flush(peer.id, id);
     const ack = await request(peer, '/message', m);
     if (ack.ok !== true || ack.id !== id) throw Error('ACK peer tidak valid.');
     db.prepare('UPDATE messages SET status=? WHERE id=?').run('delivered', id);
@@ -193,19 +186,14 @@ app.post('/api/messages', wrap(async (req, res) => {
     res.status(502).json({ error: `Pengiriman belum terkonfirmasi: ${error.message}`, message: getMessage(id) });
   } finally { sending.delete(id); io.emit('message', getMessage(id)); }
 }));
-const groups = installGroups({ app, db, io, nodeId, name, getName: () => name, peers, request, uuid, wrap, media, changes: () => changes });
-changes = installMessageChanges({ app, db, io, nodeId, peers, request, uuid, wrap, media, getMessage, groups, isSending: id => sending.has(id) || groups.sending.has(id) });
-// Panggilan pribadi dan grup saling mengunci: satu node hanya satu panggilan.
-let groupCalls;
-const calls = installCalls({ app, io, db, nodeId, peers, request, uuid, wrap, otherBusy: () => groupCalls.busy() });
-groupCalls = installGroupCalls({ app, io, db, nodeId, peers, request, uuid, wrap, otherBusy: () => calls.busy() });
+installGroups({ app, db, io, nodeId, name, getName: () => name, peers, request, uuid, wrap, media });
+const calls = installCalls({ app, io, db, nodeId, peers, request, uuid, wrap });
 function removePeerById(req, res) {
   const id = String(req.params.id || '');
   if (!uuid(id)) return res.status(400).json({ error: 'ID peer tidak valid.' });
   const existing = db.prepare('SELECT * FROM peers WHERE id=?').get(id);
   if (!existing) return res.status(404).json({ error: 'Peer tidak ditemukan.' });
   calls.removePeer(id); // Kirim hangup sebelum alamat peer dihapus.
-  groupCalls.removePeer(id);
   db.prepare('DELETE FROM peers WHERE id=?').run(id);
   statuses.delete(id);
   io.emit('peers', peers());
@@ -233,7 +221,7 @@ const heartbeat = setInterval(async () => {
   if (checking) return;
   checking = true;
   try { await Promise.all(peers().map(async p => {
-    try { const remote = await request(p, '/api/node/info'); mark(p.id, remote.id === p.id); if (remote.id === p.id) void changes.flush(p.id); }
+    try { const remote = await request(p, '/api/node/info'); mark(p.id, remote.id === p.id); }
     catch { mark(p.id, false); }
   })); } finally { checking = false; }
 }, 5000);
