@@ -89,7 +89,8 @@ async function request(peer, path, body) {
   const response = await fetch(`http://${peer.host}:${peer.port}${path}`, {
     method: body ? 'POST' : 'GET',
     ...(body?.attachment ? media.outgoing(body) : { headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined }),
-    signal: AbortSignal.timeout(body?.attachment ? 30000 : 4000), redirect: 'error'
+    // Sinyal panggilan diberi waktu lebih lama: Hamachi relay bisa memakan beberapa detik.
+    signal: AbortSignal.timeout(body?.attachment ? 30000 : path === '/call/signal' ? 15000 : 4000), redirect: 'error'
   });
   const result = await response.json();
   if (!response.ok) throw Error(result.error || `HTTP ${response.status}`);

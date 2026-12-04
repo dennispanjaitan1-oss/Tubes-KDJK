@@ -104,6 +104,7 @@ export function installCalls({ app, io, db, nodeId, peers, request, uuid, wrap }
       if (m.type === 'invite' && active !== s && ack.result === 'delivered') void notifyPeer(s, 'cancelled');
       res.json(ack);
     } catch (e) {
+      console.error(`Signal ${m.type} ke ${peer.name} (${peer.host}:${peer.port}) gagal: ${e.message}`);
       end(s, 'peer-offline', true);
       res.status(502).json({ error: `Signaling gagal: ${e.message}` });
     }

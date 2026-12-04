@@ -35,7 +35,7 @@ export default function useCall() {
       const task = s.outgoing.then(async () => {
         if (s.closed && !['decline', 'hangup'].includes(type)) return;
         const r = await fetch('/api/calls/signal', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ socketId: socket.id, callId: s.callId, to: s.peer.id, type, mediaType: s.mediaType, payload }), signal: AbortSignal.timeout(7000) });
+          body: JSON.stringify({ socketId: socket.id, callId: s.callId, to: s.peer.id, type, mediaType: s.mediaType, payload }), signal: AbortSignal.timeout(20000) });
         const result = await r.json();
         if (!r.ok) throw Error(result.error || 'Signaling gagal.');
         if (result.result !== 'delivered') throw Error(reasons[result.result] || 'Peer tidak menerima panggilan.');
