@@ -1473,3 +1473,10 @@ textarea:focus-visible {
 .call-log-info span { font-size: 12.5px; }
 .call-history-row time { flex-shrink: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
 .call-log-actions { display: flex; flex-shrink: 0; gap: 6px; }
+
+
+/* Edit & hapus pesan */
+.message-deleted { font-style: italic; color: var(--text-muted); }
+.message-edit { display: flex; flex-direction: column; gap: 8px; width: min(340px, 64vw); }
+.message-edit textarea { width: 100%; resize: vertical; }
+.message-edit > div { display: flex; justify-content: flex-end; gap: 8px; }

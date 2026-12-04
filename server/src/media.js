@@ -61,6 +61,12 @@ export function installMedia({ app, db, dataDir, uuid }) {
       throw e;
     }
   }
+  function remove(id) {
+    const a = get(id);
+    if (!a) return;
+    db.prepare('DELETE FROM attachments WHERE messageId=?').run(id);
+    try { unlinkSync(join(directory, a.internalName)); } catch (e) { if (e.code !== 'ENOENT') console.error(e.message); }
+  }
   function outgoing(m) {
     const a = get(m.id);
     if (!a) throw error('File lokal tidak ditemukan.', 404);
@@ -78,5 +84,5 @@ export function installMedia({ app, db, dataDir, uuid }) {
       res.sendFile(join(directory, a.internalName), e => { if (e) next(e); });
     } else res.download(join(directory, a.internalName), a.name, e => { if (e) next(e); });
   });
-  return { decorate, same, prepare, persist, outgoing };
+  return { decorate, same, prepare, persist, outgoing, remove };
 }
