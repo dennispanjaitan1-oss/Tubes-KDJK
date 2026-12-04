@@ -169,7 +169,7 @@ try {
   const restartedPort = await start('Call-B');
   const persisted = await api(restartedPort, '/api/calls/history');
   assert.ok(persisted.some(h => h.mediaType === 'video' && h.reason === 'peer-removed'));
-  await a.getByRole('button', { name: 'Settings', exact: true }).click();
+  await a.getByRole('button', { name: 'Call Log', exact: true }).click();
   await a.locator('.call-history').getByText('Riwayat panggilan', { exact: true }).waitFor();
   assert.ok(await a.locator('.call-history-row').count() >= 4);
   console.log('PASS actual timeout, browser unavailable, peer offline; no remaining media streams or JS errors');

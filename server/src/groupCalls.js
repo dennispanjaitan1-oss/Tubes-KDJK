@@ -1,6 +1,8 @@
 // Signaling panggilan video grup (mesh). Media tidak pernah melewati backend ini.
 // Satu grup = satu ruang. Setiap kali bergabung, browser membuat `session` baru
 // sehingga sinyal basi dari sesi sebelumnya otomatis diabaikan.
+import { randomUUID } from 'node:crypto';
+
 export function installGroupCalls({ app, io, db, nodeId, peers, request, uuid, wrap, otherBusy }) {
   const RING_MS = 45000;
   let room = null; // { groupId, session, ownerId, phase: 'ringing'|'joined', callers:Set, timer }
@@ -33,25 +35,47 @@ export function installGroupCalls({ app, io, db, nodeId, peers, request, uuid, w
     } catch (e) { return { peerId: peer.id, name: peer.name, ok: false, result: 'offline', error: e.message }; }
   }
 
+  // Riwayat grup memakai tabel call_history (dibuat di calls.js) dengan peerId "group:<id>".
+  function record(groupId, direction) {
+    const historyId = randomUUID();
+    const name = db.prepare('SELECT name FROM chat_groups WHERE id=?').get(groupId)?.name || 'Grup';
+    db.prepare('INSERT INTO call_history VALUES (?,?,?,?,?,?,NULL,NULL,0,?,NULL)').run(historyId, `group:${groupId}`, name, direction, 'video', new Date().toISOString(), 'ringing');
+    io.emit('call:history');
+    return historyId;
+  }
+
+  // Dianggap tersambung saat ada pertukaran answer WebRTC dengan peserta lain.
+  function markConnected() {
+    if (room.connectedAt) return;
+    room.connectedAt = Date.now();
+    db.prepare("UPDATE call_history SET connectedAt=?, status='connected' WHERE callId=?").run(new Date(room.connectedAt).toISOString(), room.historyId);
+    io.emit('call:history');
+  }
+
   function close(reason) {
     const s = room;
     if (!s) return;
     room = null; clearTimeout(s.timer);
+    const now = Date.now();
+    const status = s.connectedAt ? 'ended' : reason === 'timeout' ? 'missed' : reason === 'decline' ? 'declined' : 'cancelled';
+    db.prepare('UPDATE call_history SET endedAt=?, durationSeconds=?, status=?, reason=? WHERE callId=?')
+      .run(new Date(now).toISOString(), s.connectedAt ? (now - s.connectedAt) / 1000 : 0, status, reason, s.historyId);
+    io.emit('call:history');
     io.to(s.ownerId).emit('group-call:ended', { groupId: s.groupId, session: s.session, reason });
     broadcast();
   }
 
-  function leave() {
+  function leave(reason = 'hangup') {
     const s = room;
     if (!s) return;
-    close('hangup');
+    close(reason);
     if (s.phase === 'joined') void Promise.all(memberPeers(s.groupId).map(p => send(p, message(p.id, s.groupId, s.session, 'leave'))));
   }
 
   io.on('connection', socket => {
     if (socket.handshake.auth?.groupCalls !== true) return;
     socket.join('group-call-ui'); socket.emit('group-call:busy', snapshot());
-    socket.on('disconnect', () => { if (room?.ownerId === socket.id) leave(); });
+    socket.on('disconnect', () => { if (room?.ownerId === socket.id) leave('browser-disconnected'); });
   });
 
   // Browser -> node sendiri: mulai, terima, atau gabung kembali.
@@ -62,7 +86,7 @@ export function installGroupCalls({ app, io, db, nodeId, peers, request, uuid, w
     const accepting = room?.phase === 'ringing' && room.groupId === groupId && room.ownerId === socketId;
     if (otherBusy() || room && !accepting) return res.status(409).json({ error: 'Node sedang menerima/menjalankan panggilan lain.' });
     clearTimeout(room?.timer);
-    room = { groupId, session, ownerId: socketId, phase: 'joined' };
+    room = { groupId, session, ownerId: socketId, phase: 'joined', historyId: accepting ? room.historyId : record(groupId, 'outgoing') };
     broadcast();
     const targets = memberPeers(groupId);
     const deliveries = await Promise.all(targets.map(p => send(p, message(p.id, groupId, session, 'join', { ring }))));
@@ -81,12 +105,13 @@ export function installGroupCalls({ app, io, db, nodeId, peers, request, uuid, w
     if (!peer) return res.status(404).json({ error: 'Peer bukan anggota yang dikenal.' });
     const result = await send(peer, m);
     if (!result.ok) return res.status(502).json({ error: `Signaling gagal: ${result.error}` });
+    if (type === 'answer' && result.result === 'delivered' && room?.session === session) markConnected();
     res.json(result);
   }));
 
   // Keluar dari panggilan, atau menolak undangan yang sedang berdering.
   app.post('/api/group-calls/leave', (req, res) => {
-    if (room && room.ownerId === req.body?.socketId) leave();
+    if (room && room.ownerId === req.body?.socketId) leave(room.phase === 'ringing' ? 'decline' : 'hangup');
     res.json({ ok: true });
   });
 
@@ -115,11 +140,12 @@ export function installGroupCalls({ app, io, db, nodeId, peers, request, uuid, w
       if (!m.ring) return ack('ignored');
       const owner = [...io.sockets.sockets.values()].find(socket => socket.handshake.auth?.groupCalls === true);
       if (!owner) return ack('unavailable');
-      room = { groupId: m.groupId, session: null, ownerId: owner.id, phase: 'ringing', callers: new Set([m.from]) };
+      room = { groupId: m.groupId, session: null, ownerId: owner.id, phase: 'ringing', callers: new Set([m.from]), historyId: record(m.groupId, 'incoming') };
       room.timer = setTimeout(() => close('timeout'), RING_MS); room.timer.unref();
       forward({ ringing: true }); broadcast(); return ack('ringing');
     }
     if (!sameRoom || room.phase !== 'joined' || m.target !== room.session) return ack('ignored');
+    if (m.type === 'answer') markConnected();
     forward(); ack('delivered');
   });
 

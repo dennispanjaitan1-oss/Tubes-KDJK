@@ -102,6 +102,18 @@ try {
   await button(a, 'Gabung').click(); await mesh([a, b]);
   await button(a, 'Keluar').click(); await button(b, 'Keluar').click();
   await clean(a); await clean(b);
+  const history = await api(ports[0], '/api/calls/history');
+  assert.ok(history.length >= 3 && history.every(h => h.peerId === `group:${group.id}` && h.peerName === 'Tim Video' && h.endedAt));
+  assert.equal(history[0].direction, 'incoming'); assert.equal(history[0].status, 'ended'); assert.ok(history[0].durationSeconds > 0);
+  assert.equal(history[1].direction, 'outgoing'); assert.equal(history[1].status, 'cancelled');
+  assert.ok((await api(ports[1], '/api/calls/history')).some(h => h.status === 'declined'));
+  await a.getByRole('button', { name: 'Call Log', exact: true }).click();
+  await a.locator('.call-history-row').first().waitFor();
+  assert.equal(await a.locator('.call-history-row').count(), history.length);
+  await a.screenshot({ path: 'test-results/call-log.png' });
+  await a.setViewportSize({ width: 390, height: 844 });
+  assert.ok(await a.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await a.screenshot({ path: 'test-results/call-log-mobile.png' });
   assert.deepEqual(errors, []);
   console.log('PASS tutup tab, tolak, batal, panggilan ulang, cleanup media; 0 pageerror');
 } finally {

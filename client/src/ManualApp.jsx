@@ -14,6 +14,7 @@ import {
   Moon,
   Plus,
   Phone,
+  PhoneCall,
   Reply,
   Video,
   RotateCcw,
@@ -32,6 +33,7 @@ import MediaComposer, { MediaBubble } from './components/MediaComposer.jsx';
 import useCall from './useCall.js';
 import CallPanel from './components/CallPanel.jsx';
 import useGroupCall from './useGroupCall.js';
+import CallLog from './components/CallLog.jsx';
 import GroupCallPanel from './components/GroupCallPanel.jsx';
 
 async function api(path, body, binary) {
@@ -417,6 +419,7 @@ export default function ManualApp() {
 
   const navItems = [
     { id: 'chats', label: 'Chats', icon: MessageCircle, badge: localOnline },
+    { id: 'calls', label: 'Call Log', icon: PhoneCall },
     { id: 'peers', label: 'Peers', icon: Users },
     { id: 'monitor', label: 'Network Monitor', icon: Activity },
     { id: 'settings', label: 'Settings', icon: Settings }
@@ -459,10 +462,9 @@ export default function ManualApp() {
               );
             })}
           </nav>
-          <div className="rail-divider" />
           <motion.button
             type="button"
-            className="rail-btn"
+            className="rail-btn rail-theme"
             aria-label={dark ? 'Aktifkan Light Mode' : 'Aktifkan Dark Mode'}
             title={dark ? 'Light Mode' : 'Dark Mode'}
             onClick={toggleTheme}
@@ -905,6 +907,22 @@ export default function ManualApp() {
             </motion.section>
           )}
 
+          {tab === 'calls' && (
+            <CallLog
+              history={callHistory}
+              peers={peers}
+              groups={groups}
+              canCall={calls.ready && !callBusy}
+              canGroupCall={groupCalls.ready && !callBusy}
+              onCall={calls.start}
+              onGroupCall={groupCalls.start}
+              onOpenChat={id => {
+                setSelected(id);
+                setTab('chats');
+              }}
+            />
+          )}
+
           {tab === 'monitor' && (
             <NetworkMonitor
               node={node}
@@ -1001,18 +1019,8 @@ export default function ManualApp() {
               <div className="glass-card">
                 <strong style={{ display: 'block', marginBottom: 6 }}>Cakupan Mode Manual P2P</strong>
                 <p className="muted" style={{ margin: 0, fontSize: 13, lineHeight: 1.6 }}>
-                  Teks, file/gambar (maksimum 10 MiB), dan voice note (maksimum 2 menit) tersedia untuk private chat dan grup. Voice/video call pribadi memakai WebRTC dengan signaling HTTP antarnode, tanpa TURN default. Mikrofon/kamera memerlukan localhost atau HTTPS. Video call grup memakai koneksi mesh (setiap peserta harus saling Connect Peer); kualitas turun otomatis saat peserta bertambah. Rekaman panggilan dan riwayat panggilan grup tidak tersedia.
+                  Teks, file/gambar (maksimum 10 MiB), dan voice note (maksimum 2 menit) tersedia untuk private chat dan grup. Voice/video call pribadi memakai WebRTC dengan signaling HTTP antarnode, tanpa TURN default. Mikrofon/kamera memerlukan localhost atau HTTPS. Video call grup memakai koneksi mesh (setiap peserta harus saling Connect Peer); kualitas turun otomatis saat peserta bertambah. Riwayat panggilan tersedia di menu Call Log; rekaman panggilan tidak tersedia.
                 </p>
-              </div>
-              <div className="glass-card call-history">
-                <strong>Riwayat panggilan</strong>
-                <p className="muted">100 sesi terbaru, tersimpan lokal. Durasi dihitung sejak WebRTC tersambung.</p>
-                {!callHistory.length && <p>Belum ada panggilan.</p>}
-                {callHistory.map(item => <div className="call-history-row" key={item.callId}>
-                  <strong>{item.peerName} · {item.direction === 'incoming' ? 'Masuk' : 'Keluar'} · {item.mediaType}</strong>
-                  <span>{new Date(item.startedAt).toLocaleString('id-ID')} · {({ ended: 'Selesai', declined: 'Ditolak', failed: 'Gagal', missed: 'Tidak terjawab', cancelled: 'Dibatalkan', ringing: 'Memanggil', connected: 'Terhubung' })[item.status] || item.status}</span>
-                  <small>{!item.endedAt ? 'Sedang berlangsung' : item.durationSeconds == null ? 'Durasi tidak tersedia (node terhenti)' : `Durasi ${Math.round(item.durationSeconds)} detik`}</small>
-                </div>)}
               </div>
             </motion.section>
           )}
